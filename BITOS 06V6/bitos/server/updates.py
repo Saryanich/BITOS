@@ -357,14 +357,10 @@ class BipInstaller:
             return False, f"Не удалось запустить приложение: {e}"
 
 class UpdateManager:
-    """Safe GitHub-tree updater for BITOS 06V6 only.
+    """Download a full repository ZIP, validate it, and apply BITOS 06V6 files only.
 
-    The GitHub tree is pinned to one commit. Only managed program files are
-    downloaded; user data, settings, logs, installed apps and desktop files
-    are never included in an update payload.
+    User data, settings, logs, installed apps and desktop files are excluded.
     """
-    API_TREE_URL = "https://api.github.com/repos/Saryanich/BITOS/git/trees/main?recursive=1"
-    RAW_BASE = "https://raw.githubusercontent.com/Saryanich/BITOS/{commit}/BITOS%2006V6/"
     ROOT_FILES = frozenset({"main.pyw", "bitos/__init__.py",
                             "bitos/system/restart.pyw", "bitos/system/Installer.pyw",
                             "bitos/system/BITOSterm.pyw"})
@@ -542,7 +538,7 @@ class UpdateManager:
                 raise RuntimeError(f"Повреждён ZIP репозитория: {bad_member}")
             prefix = "BITOS 06V6/"
             for name in archive.namelist():
-                normalized = name.replace("\\\\", "/")
+                normalized = name.replace("\\", "/")
                 marker = "/" + prefix
                 position = normalized.find(marker)
                 if position < 0 or normalized.endswith("/"):
@@ -711,10 +707,6 @@ class UpdateManager:
                     raise RuntimeError(f"Пакет обновления повреждён: {bad_member}")
                 if check.namelist().count("manifest.json") != 1:
                     raise RuntimeError("В пакете отсутствует единственный манифест обновления")
-            with zipfile.ZipFile(archive_path, "r") as check:
-                bad = check.testzip()
-                if bad:
-                    raise RuntimeError(f"Повреждён ZIP-архив: {bad}")
             self.package_path = str(archive_path)
             return str(archive_path)
 
