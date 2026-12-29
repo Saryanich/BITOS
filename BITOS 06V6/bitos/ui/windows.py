@@ -1682,12 +1682,15 @@ class Desktop:
             if user32 is None:
                 return
 
-            # Keep both taskbars hidden; Windows sometimes recreates/reshows
-            # the shell window after display or Explorer state changes.
-            for raw_hwnd in tuple(self._windows_shell_taskbars):
-                hwnd = wintypes.HWND(raw_hwnd)
-                if user32.IsWindowVisible(hwnd):
-                    user32.ShowWindow(hwnd, 0)
+            # Explorer can recreate taskbar HWNDs after a restart or display change.
+            for class_name in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+                found = user32.FindWindowW(class_name, None)
+                if found:
+                    raw_hwnd = int(found)
+                    if raw_hwnd not in self._windows_shell_taskbars:
+                        self._windows_shell_taskbars[raw_hwnd] = True
+                    if user32.IsWindowVisible(found):
+                        user32.ShowWindow(found, 0)  # SW_HIDE
 
             self._hide_windows_shell_overlays(user32)
 
