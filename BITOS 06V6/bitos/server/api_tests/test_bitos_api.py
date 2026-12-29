@@ -731,7 +731,7 @@ def test_restart_helper_uses_git_blob_nul_header():
 
     restart = _load_restart_helper()
     payload = b"hello"
-    expected = hashlib.sha1(b"blob 5\\0hello").hexdigest()
+    expected = hashlib.sha1(b"blob 5\0hello").hexdigest()
     assert restart.git_blob_sha(payload) == expected
 
 
@@ -757,7 +757,7 @@ def test_restart_apply_archive_accepts_valid_git_blob_and_updates_manifest(tmp_p
         "schema": 1,
         "commit": "a" * 40,
         "files": {"main.pyw": hashlib.sha256(payload).hexdigest()},
-        "git_blobs": {"main.pyw": hashlib.sha1(b"blob 11\\0" + payload).hexdigest()},
+        "git_blobs": {"main.pyw": hashlib.sha1(b"blob 11\0" + payload).hexdigest()},
         "deleted": [],
         "tracked_files": ["main.pyw"],
     }

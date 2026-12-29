@@ -32,7 +32,7 @@ MANAGED_DIRS = (
 
 def git_blob_sha(payload: bytes) -> str:
     """Return Git's SHA-1 for a blob, including its NUL-terminated header."""
-    header = f"blob {len(payload)}\\0".encode("ascii")
+    header = f"blob {len(payload)}\0".encode("ascii")
     return hashlib.sha1(header + payload).hexdigest()
 
 
