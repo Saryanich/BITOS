@@ -450,7 +450,7 @@ class BITOS:
     """BITOS 06V6 — stable desktop shell and system services."""
     def __init__(self):
         self.version = "06V6"
-        self.build = "Release"
+        self.build = "BETA 29.12"
         self.current_user = "User"
         
         # Структура сборки: bitos/{ui,server,system}; учитываем регистр каталога.
