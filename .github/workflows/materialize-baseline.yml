@@ -1,0 +1,46 @@
+name: Materialize clean BITOS source
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.upload/fragment-*'
+permissions:
+  contents: write
+jobs:
+  materialize:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Build clean source tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf bitos
+          mkdir -p bitos
+          cp -a "BETA 06V6/bitos/." bitos/
+          rm -f bitos/main.pyw
+          find bitos/system/Config/wallpapers -maxdepth 1 -type f \
+            ! -name 'buinw1.png' ! -name 'buinw2.png' ! -name 'buinw3.png' ! -name 'buinw4.png' -delete
+          mkdir -p bitos/system/Apps bitos/system/DesktopFile bitos/system/Logs bitos/system/Security bitos/system/Temp/Trash bitos/system/Temp/updates
+          find bitos/system/Logs bitos/system/Temp bitos/system/Security -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          cat .upload/fragment-*.bin > /tmp/BITOS_baseline_patch.tar.xz
+          echo "0d1bc23e49b9d50b1c34368c2baac7655e2cafd1b5ef3e2353a082e14a810c31  /tmp/BITOS_baseline_patch.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/BITOS_baseline_patch.tar.xz -C .
+          find bitos -type d -name __pycache__ -prune -exec rm -rf {} +
+          find bitos -type f \( -name '*.pyc' -o -name '*.pyo' -o -name '*.log' -o -name '*.tmp' \) -delete
+          test -f main.pyw
+          test -f bitos/server/bitos_api.py
+          test -f bitos/server/api_tests/test_bitos_api.py
+          test -f bitos/ui/windows.py
+          test "$(find bitos/system/Config/wallpapers -maxdepth 1 -type f -name 'buinw*.png' | wc -l)" -eq 4
+          test "$(find bitos/system/Sounds -maxdepth 1 -type f -name '*.wav' | wc -l)" -eq 12
+          rm -rf "BETA 06V6" "BITOS 04V6 SM" "BITOS 05V6.py" .upload
+          rm -f .github/workflows/materialize-baseline.yml
+          rmdir .github/workflows 2>/dev/null || true
+          rmdir .github 2>/dev/null || true
+          git add -A
+          git -c user.name="BITOS Release Bot" -c user.email="actions@users.noreply.github.com" commit -m "Publish clean BITOS 06V6 with BITOS API"
+          git push origin HEAD:main
