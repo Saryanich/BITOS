@@ -50,6 +50,7 @@ class BipInstaller:
     def __init__(self, parent, bitos):
         self.parent = parent
         self.bitos = bitos
+        self.last_process = None
         self.apps_path = os.path.join(bitos.system_paths["root"], "Apps")
         self.installed_db = os.path.join(self.apps_path, "installed.json")
         self.start_menu_db = os.path.join(bitos.system_paths["config"], "start_menu_apps.json")
@@ -347,6 +348,7 @@ class BipInstaller:
                 if transport and api is not None:
                     api.stop_transport_for_app(app_id)
                 raise
+            self.last_process = process
             if transport and api is not None:
                 api.register_process(app_id, process, token=transport.get("token"))
             return True, f"Запущено {info.get('name', app_id)}"
