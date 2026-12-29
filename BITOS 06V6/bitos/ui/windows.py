@@ -1639,7 +1639,12 @@ class Desktop:
             user32.SetForegroundWindow(hwnd)
             self._windows_shell_guard_tick()
         except Exception as exc:
-            self._windows_shell_guard_active = False
+            # If fullscreen setup fails after a taskbar was hidden, never leave
+            # the user's Windows shell in a modified state.
+            try:
+                self._restore_windows_shell()
+            except Exception:
+                self._windows_shell_guard_active = False
             try:
                 if getattr(self.bitos.ui_manager, "logs_enabled", True):
                     self.bitos.error_manager._log_warning("BITOS Fullscreen", str(exc))
