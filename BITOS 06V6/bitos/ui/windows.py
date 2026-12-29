@@ -1601,18 +1601,36 @@ class Desktop:
                 ctypes.c_int, ctypes.c_int, wintypes.UINT
             ]
             user32.GetForegroundWindow.restype = wintypes.HWND
-            user32.GetWindowThreadProcessId.argtypes = [
-                wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
-            ]
+            user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+            user32.GetSystemMetrics.restype = ctypes.c_int
+            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
             self._windows_shell_user32 = user32
             self._windows_shell_taskbars = {}
-            for class_name in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
-                hwnd = user32.FindWindowW(class_name, None)
-                if hwnd:
-                    self._windows_shell_taskbars[int(hwnd)] = bool(user32.IsWindowVisible(hwnd))
-                    user32.ShowWindow(hwnd, 0)  # SW_HIDE
+
+            # Only the primary taskbar is hidden: BITOS occupies the primary
+            # display. Secondary display taskbars belong to uncovered displays.
+            taskbar = user32.FindWindowW("Shell_TrayWnd", None)
+            if taskbar:
+                self._windows_shell_taskbars[int(taskbar)] = bool(
+                    user32.IsWindowVisible(taskbar)
+                )
+                user32.ShowWindow(taskbar, 0)  # SW_HIDE
 
             self._windows_shell_guard_active = True
+
+            # "Zoomed" Tk windows use the Windows work area and leave the
+            # taskbar strip uncovered. A shell must cover the actual monitor.
+            self.root.update_idletasks()
+            hwnd = wintypes.HWND(self.root.winfo_id())
+            width = user32.GetSystemMetrics(0)   # SM_CXSCREEN
+            height = user32.GetSystemMetrics(1)  # SM_CYSCREEN
+            if width > 0 and height > 0:
+                self.root.geometry(f"{width}x{height}+0+0")
+                user32.SetWindowPos(
+                    hwnd, ctypes.c_void_p(-1), 0, 0, width, height,
+                    0x0020 | 0x0040  # SWP_FRAMECHANGED | SWP_SHOWWINDOW
+                )
+            user32.SetForegroundWindow(hwnd)
             self._windows_shell_guard_tick()
         except Exception as exc:
             self._windows_shell_guard_active = False
@@ -1682,15 +1700,14 @@ class Desktop:
             if user32 is None:
                 return
 
-            # Explorer can recreate taskbar HWNDs after a restart or display change.
-            for class_name in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
-                found = user32.FindWindowW(class_name, None)
-                if found:
-                    raw_hwnd = int(found)
-                    if raw_hwnd not in self._windows_shell_taskbars:
-                        self._windows_shell_taskbars[raw_hwnd] = True
-                    if user32.IsWindowVisible(found):
-                        user32.ShowWindow(found, 0)  # SW_HIDE
+            # Explorer can recreate the primary taskbar HWND after a restart.
+            found = user32.FindWindowW("Shell_TrayWnd", None)
+            if found:
+                raw_hwnd = int(found)
+                if raw_hwnd not in self._windows_shell_taskbars:
+                    self._windows_shell_taskbars[raw_hwnd] = True
+                if user32.IsWindowVisible(found):
+                    user32.ShowWindow(found, 0)  # SW_HIDE
 
             self._hide_windows_shell_overlays(user32)
 
@@ -1701,20 +1718,24 @@ class Desktop:
                     foreground, ctypes.byref(foreground_pid)
                 )
             managed_pids = set(getattr(self.taskbar, "process_buttons", {}).keys())
+            hwnd = wintypes.HWND(self.root.winfo_id())
+            width = user32.GetSystemMetrics(0)
+            height = user32.GetSystemMetrics(1)
 
             if foreground and foreground_pid.value in managed_pids:
-                # BIP applications are the only external windows allowed above
-                # the BITOS desktop.
+                # A launched BIP app is allowed above the fullscreen shell.
                 user32.SetWindowPos(
                     foreground, ctypes.c_void_p(-1), 0, 0, 0, 0,
                     0x0001 | 0x0002 | 0x0010 | 0x0040
                 )
             elif not self._permission_dialog_active:
-                hwnd = wintypes.HWND(self.root.winfo_id())
-                user32.SetWindowPos(
-                    hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0,
-                    0x0001 | 0x0002 | 0x0010 | 0x0040
-                )
+                # Reassert real monitor bounds and topmost order. Do not just
+                # "maximize": Windows taskbar auto-hide uses the uncovered edge.
+                if width > 0 and height > 0:
+                    user32.SetWindowPos(
+                        hwnd, ctypes.c_void_p(-1), 0, 0, width, height,
+                        0x0010 | 0x0040  # SWP_NOACTIVATE | SWP_SHOWWINDOW
+                    )
         except Exception:
             pass
         try:
