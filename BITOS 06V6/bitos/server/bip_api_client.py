@@ -108,6 +108,15 @@ class BIPAPIClient:
     def emit(self, event: str, **payload):
         return self.call("events.emit", event=event, payload=payload)
 
+    def system_diagnostics(self):
+        return self.call("system.diagnostics")
+
+    def apps_list(self):
+        return self.call("apps.list")
+
+    def apps_launch(self, app_id: str):
+        return self.call("apps.launch", app_id=str(app_id))
+
 
 api = BIPAPIClient()
 
@@ -121,6 +130,8 @@ class _SystemAPI:
         return self.client.log(message)
     def audit(self, action, details=None):
         return self.client.audit(action, details)
+    def diagnostics(self):
+        return self.client.system_diagnostics()
 
 
 class _FilesAPI:
@@ -139,6 +150,15 @@ class _DataAPI:
         return self.client.data_read(key, default)
     def write(self, key, value):
         return self.client.data_write(key, value)
+
+
+class _AppsAPI:
+    def __init__(self, client):
+        self.client = client
+    def list(self):
+        return self.client.apps_list()
+    def launch(self, app_id):
+        return self.client.apps_launch(app_id)
 
 
 class _ServicesAPI:
@@ -170,6 +190,7 @@ class BITOS:
         self.data = _DataAPI(self.client)
         self.services = _ServicesAPI(self.client)
         self.events = self
+        self.apps = _AppsAPI(self.client)
 
     def call(self, method, **params):
         return self.client.call(method, **params)

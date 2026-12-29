@@ -590,5 +590,15 @@ class BITOS:
             self.ui_root = None
             root.destroy()
             
+        # A pending update is considered healthy after the desktop has remained
+        # responsive for ten seconds; otherwise the launcher retries and rolls back.
+        try:
+            from bitos.server.updates import mark_boot_success
+            root.after(10000, lambda: mark_boot_success(os.path.dirname(self.base_path)))
+        except Exception:
+            pass
+
+        self._shutdown_callback = on_close
         root.protocol("WM_DELETE_WINDOW", on_close)
         root.mainloop()
+        self._shutdown_callback = None

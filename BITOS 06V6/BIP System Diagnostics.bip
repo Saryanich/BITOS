@@ -1,0 +1,225 @@
+---METADATA---
+id: bitos.diagnostics
+name: BIP System Diagnostics
+version: 1.0
+icon: 🩺
+main: main.py
+---CODE---
+# -*- coding: utf-8 -*-
+"""BIP System Diagnostics — безопасная диагностика BITOS 06V6."""
+import json
+import threading
+import uuid
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+from bitos.server.bip_api_client import bitos, BIPAPIClient, BIPAPIError
+
+
+class DiagnosticsApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("BIP — System Diagnostics")
+        self.root.geometry("790x590")
+        self.root.minsize(680, 480)
+        self.root.configure(bg="#17191d")
+        self.client = BIPAPIClient(timeout=6)
+        self.apps = []
+        self.results = []
+        self._build()
+        self._append("BIP System Diagnostics готов. Проверки не изменяют системные настройки.")
+
+    def _build(self):
+        top = tk.Frame(self.root, bg="#17191d")
+        top.pack(fill="x", padx=18, pady=(16, 8))
+        tk.Label(top, text="BIP SYSTEM DIAGNOSTICS", bg="#17191d", fg="#ffffff",
+                 font=("Segoe UI", 17, "bold")).pack(anchor="w")
+        tk.Label(top, text="BITOS 06V6 • API • приложения • действия • безопасность",
+                 bg="#17191d", fg="#9aa4b2", font=("Segoe UI", 9)).pack(anchor="w", pady=(3, 0))
+
+        controls = tk.Frame(self.root, bg="#17191d")
+        controls.pack(fill="x", padx=18, pady=8)
+        self.run_button = tk.Button(controls, text="Полная проверка", command=self.run_all,
+                                    bg="#0878d1", fg="white", bd=0, padx=14, pady=8)
+        self.run_button.pack(side="left", padx=(0, 7))
+        tk.Button(controls, text="Обновить список приложений", command=self.refresh_apps,
+                  bg="#303640", fg="white", bd=0, padx=12, pady=8).pack(side="left", padx=4)
+        tk.Button(controls, text="Тест системного звука", command=self.test_sound,
+                  bg="#303640", fg="white", bd=0, padx=12, pady=8).pack(side="left", padx=4)
+
+        body = tk.PanedWindow(self.root, orient="vertical", bg="#17191d",
+                              sashwidth=5, bd=0, relief="flat")
+        body.pack(fill="both", expand=True, padx=18, pady=(4, 10))
+        result_frame = tk.LabelFrame(body, text="Результаты диагностики", bg="#20242b",
+                                     fg="#dce4ee", bd=0, padx=8, pady=8)
+        self.output = tk.Text(result_frame, bg="#111419", fg="#dce4ee", insertbackground="white",
+                              relief="flat", wrap="word", font=("Consolas", 9), height=16)
+        self.output.pack(fill="both", expand=True)
+        body.add(result_frame, stretch="always")
+
+        app_frame = tk.LabelFrame(body, text="Проверка открытия BIP-приложений",
+                                  bg="#20242b", fg="#dce4ee", bd=0, padx=8, pady=8)
+        self.app_list = tk.Listbox(app_frame, bg="#111419", fg="#dce4ee", selectbackground="#0878d1",
+                                   relief="flat", height=5, font=("Segoe UI", 9))
+        self.app_list.pack(fill="both", expand=True, side="left")
+        tk.Button(app_frame, text="Открыть выбранное", command=self.launch_selected,
+                  bg="#0878d1", fg="white", bd=0, padx=12, pady=7).pack(side="right", padx=8)
+        body.add(app_frame)
+
+        self.status = tk.Label(self.root, text="Ожидание проверки", bg="#17191d", fg="#9aa4b2",
+                               anchor="w", font=("Segoe UI", 9))
+        self.status.pack(fill="x", padx=18, pady=(0, 12))
+
+    def _append(self, text):
+        self.output.insert("end", str(text) + "\n")
+        self.output.see("end")
+
+    def _result(self, name, passed, details=""):
+        state = "PASS" if passed else "FAIL"
+        self.results.append((name, passed, str(details)))
+        self.root.after(0, lambda: self._append(f"[{state}] {name}" + (f" — {details}" if details else "")))
+
+    def run_all(self):
+        if not self.client.available:
+            messagebox.showerror("BIP Diagnostics", "BITOS API недоступен. Запустите приложение через BITOS.", parent=self.root)
+            return
+        self.run_button.config(state="disabled")
+        self.results = []
+        self.output.delete("1.0", "end")
+        self.status.config(text="Выполняется полная проверка…")
+        threading.Thread(target=self._run_checks, daemon=True, name="BIP-Diagnostics").start()
+
+    def _run_checks(self):
+        def test(name, fn):
+            try:
+                value = fn()
+                self._result(name, True, value if isinstance(value, str) else "")
+                return value
+            except Exception as exc:
+                self._result(name, False, str(exc))
+                return None
+
+        info = test("API: соединение и system.info", lambda: self.client.system_info())
+        diagnostics = test("BITOS: полная внутренняя диагностика", lambda: self.client.system_diagnostics())
+        if isinstance(diagnostics, dict):
+            for item in diagnostics.get("checks", []):
+                self._result("SYSTEM: " + str(item.get("name", "проверка")),
+                             item.get("ok") is True, item.get("details", ""))
+        if isinstance(info, dict):
+            test("API: версия и идентификатор приложения",
+                 lambda: "версия=" + str(info.get("version")) + ", API=" + str(info.get("api_version"))
+                 if info.get("app_id") == "bitos.diagnostics" else (_ for _ in ()).throw(RuntimeError("app_id не совпал")))
+        snapshot = test("Служба мониторинга", lambda: self.client.monitor_snapshot())
+        if snapshot is not None:
+            test("Мониторинг: структура ответа", lambda: "snapshot получен" if isinstance(snapshot, dict) else
+                 (_ for _ in ()).throw(RuntimeError("неверный формат")))
+
+        marker = {"probe": uuid.uuid4().hex, "source": "BIP System Diagnostics"}
+        def data_roundtrip():
+            self.client.data_write("diagnostics/last_self_test.json", marker)
+            if self.client.data_read("diagnostics/last_self_test.json") != marker:
+                raise RuntimeError("прочитанные данные не совпадают")
+            return "чтение/запись подтверждены"
+        test("API: хранилище данных", data_roundtrip)
+
+        def file_roundtrip():
+            probe = "BIP diagnostics " + marker["probe"]
+            self.client.file_write("diagnostics_probe.txt", probe)
+            if self.client.file_read("diagnostics_probe.txt") != probe:
+                raise RuntimeError("прочитанный файл не совпадает")
+            return "файл записан и прочитан"
+        test("API: чтение и запись файлов приложения", file_roundtrip)
+        test("API: журнал приложения", lambda: self.client.log("BIP diagnostics self-test"))
+        test("API: аудит безопасности", lambda: self.client.audit("diagnostics.self_test", {"probe": marker["probe"]}))
+        test("API: шина событий", lambda: "listeners=" + str(self.client.emit("diagnostics.self_test", probe=marker["probe"])))
+
+        def reject_traversal():
+            try:
+                self.client.file_read("../outside.txt")
+            except BIPAPIError:
+                return "обход каталога заблокирован"
+            raise RuntimeError("путь ../outside.txt не был заблокирован")
+        test("Безопасность: path traversal", reject_traversal)
+
+        def reject_bad_token():
+            bad = BIPAPIClient(timeout=3)
+            bad.token = "invalid-diagnostic-token"
+            try:
+                bad.system_info()
+            except BIPAPIError:
+                return "неверный токен отклонён"
+            raise RuntimeError("неверный токен принят")
+        test("Безопасность: проверка токена", reject_bad_token)
+
+        def list_apps():
+            self.apps = self.client.apps_list()
+            if not isinstance(self.apps, list):
+                raise RuntimeError("неверный список приложений")
+            self.root.after(0, self._render_apps)
+            return f"найдено приложений: {len(self.apps)}"
+        test("BIP: реестр установленных приложений", list_apps)
+
+        def finish():
+            passed = sum(1 for _, ok, _ in self.results if ok)
+            failed = len(self.results) - passed
+            self.status.config(text=f"Проверка завершена: {passed} PASS • {failed} FAIL")
+            self.run_button.config(state="normal")
+            self._append("")
+            self._append(f"ИТОГО: {passed} PASS / {failed} FAIL")
+        self.root.after(0, finish)
+
+    def _render_apps(self):
+        self.app_list.delete(0, "end")
+        for app in self.apps:
+            self.app_list.insert("end", f"{app.get('icon', '📦')}  {app.get('name', app.get('id'))}  [{app.get('id')}]")
+
+    def refresh_apps(self):
+        def worker():
+            try:
+                self.apps = self.client.apps_list()
+                self.root.after(0, self._render_apps)
+                self.root.after(0, lambda: self.status.config(text=f"Найдено приложений: {len(self.apps)}"))
+            except Exception as exc:
+                self.root.after(0, lambda: messagebox.showerror("BIP Diagnostics", str(exc), parent=self.root))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def launch_selected(self):
+        selection = self.app_list.curselection()
+        if not selection:
+            messagebox.showinfo("BIP Diagnostics", "Сначала выберите приложение.", parent=self.root)
+            return
+        app = self.apps[selection[0]]
+        app_id = app.get("id")
+        if not app_id:
+            return
+        if not messagebox.askyesno("Запуск приложения",
+                                  f"Открыть приложение «{app.get('name', app_id)}»?",
+                                  parent=self.root):
+            return
+        def worker():
+            try:
+                result = self.client.apps_launch(app_id)
+                self.root.after(0, lambda: self.status.config(text=f"Запуск: {result.get('message', app_id)}"))
+                self.root.after(0, lambda: self._append(f"[PASS] Запуск приложения {app_id}"))
+            except Exception as exc:
+                self.root.after(0, lambda: self._append(f"[FAIL] Запуск {app_id}: {exc}"))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def test_sound(self):
+        def worker():
+            try:
+                self.client.play_sound("notification")
+                self.root.after(0, lambda: self.status.config(text="Системный звук успешно вызван"))
+            except Exception as exc:
+                self.root.after(0, lambda: messagebox.showerror("Тест звука", str(exc), parent=self.root))
+        threading.Thread(target=worker, daemon=True).start()
+
+
+def main():
+    root = tk.Tk()
+    DiagnosticsApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

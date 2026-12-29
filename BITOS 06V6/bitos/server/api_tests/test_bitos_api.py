@@ -569,3 +569,131 @@ def test_monitor_service_rpc_returns_snapshot(tmp_path):
         assert isinstance(snapshot["drives"], list)
     finally:
         api.close()
+
+
+def test_apps_list_and_launch_require_separate_capabilities(tmp_path, monkeypatch):
+    from bitos.server.updates import BipInstaller
+
+    bitos, api, _ = make_api(tmp_path)
+    apps_file = Path(bitos.system_paths["apps"]) / "installed.json"
+    apps_file.write_text(json.dumps({
+        "demo.app": {"name": "Demo", "version": "1.0", "icon": "📦", "main": "main.py"}
+    }), encoding="utf-8")
+    transport = api.create_app_transport("sample.app")
+    launched = []
+    monkeypatch.setattr(BipInstaller, "launch_app",
+                        lambda self, app_id: (launched.append(app_id) or True, "Запущено"))
+    try:
+        with pytest.raises(BITOSAPIError):
+            call(api, "sample.app", transport["token"], "apps.list")
+        api.set_app_policy("sample.app", "apps.list", "allow")
+        assert call(api, "sample.app", transport["token"], "apps.list")[0]["id"] == "demo.app"
+        with pytest.raises(BITOSAPIError):
+            call(api, "sample.app", transport["token"], "apps.launch", app_id="demo.app")
+        api.set_app_policy("sample.app", "apps.launch", "allow")
+        result = call(api, "sample.app", transport["token"], "apps.launch", app_id="demo.app")
+        assert result["launched"] is True
+        assert launched == ["demo.app"]
+    finally:
+        api.close()
+
+
+def test_apps_launch_rejects_self_and_invalid_ids(tmp_path):
+    _, api, _ = make_api(tmp_path)
+    transport = api.create_app_transport("sample.app")
+    try:
+        api.set_app_policy("sample.app", "apps.launch", "allow")
+        with pytest.raises(BITOSAPIError):
+            call(api, "sample.app", transport["token"], "apps.launch", app_id="sample.app")
+        with pytest.raises(BITOSAPIError):
+            call(api, "sample.app", transport["token"], "apps.launch", app_id="../outside")
+    finally:
+        api.close()
+
+
+def test_update_manager_limits_updates_to_06v6_program_files():
+    from bitos.server.updates import UpdateManager
+
+    allowed = (
+        "main.pyw", "bitos/server/core.py", "bitos/ui/windows.py",
+        "bitos/system/Sounds/startup.wav", "bitos/system/Config/wallpapers/buinw1.png",
+        "BIP System Diagnostics.bip",
+    )
+    blocked = (
+        "../main.pyw", "BETA 06V6/bitos/server/core.py", "BITOS 05V6.py",
+        "bitos/system/Config/theme.cfg", "bitos/system/Apps/installed.json",
+        "bitos/system/Logs/access.log", "bitos/system/Temp/updates/a.zip",
+    )
+    assert all(UpdateManager._is_managed_path(path) for path in allowed)
+    assert not any(UpdateManager._is_managed_path(path) for path in blocked)
+
+
+def test_update_manager_git_blob_sha_matches_git_object_format():
+    from bitos.server.updates import UpdateManager
+
+    assert UpdateManager._git_blob_sha(b"hello") == "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0"
+
+
+def test_sdk_exposes_permission_scoped_app_discovery(tmp_path, monkeypatch):
+    from bitos.server.bip_api_client import BITOS as SDKBITOS
+
+    bitos, api, _ = make_api(tmp_path)
+    apps_file = Path(bitos.system_paths["apps"]) / "installed.json"
+    apps_file.write_text(json.dumps({
+        "demo.app": {"name": "Demo", "version": "1.0", "icon": "📦", "main": "main.py"}
+    }), encoding="utf-8")
+    transport = api.create_app_transport("sample.app")
+    for key, value in {
+        "BITOS_BIP_APP_ID": "sample.app",
+        "BITOS_API_HOST": transport["host"],
+        "BITOS_API_PORT": str(transport["port"]),
+        "BITOS_API_TOKEN": transport["token"],
+        "BITOS_API_VERSION": transport["api_version"],
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("BITOS_API_DISABLED", raising=False)
+    api.set_app_policy("sample.app", "apps.list", "allow")
+    try:
+        assert SDKBITOS().apps.list()[0]["id"] == "demo.app"
+    finally:
+        api.close()
+
+
+def test_read_only_system_diagnostics_reports_checks_and_update_scope(tmp_path):
+    bitos, api, _ = make_api(tmp_path)
+    transport = api.create_app_transport("sample.app")
+    api.set_app_policy("sample.app", "system.diagnostics", "allow")
+    try:
+        result = call(api, "sample.app", transport["token"], "system.diagnostics")
+        assert isinstance(result["checks"], list)
+        assert result["passed"] + result["failed"] == len(result["checks"])
+        scope = next(item for item in result["checks"] if item["name"] == "Обновлятор: границы 06V6")
+        assert scope["ok"] is True
+    finally:
+        api.close()
+
+
+def test_update_boot_guard_rolls_back_after_three_failed_starts(tmp_path):
+    from bitos.server.updates import check_boot_guard
+
+    root = tmp_path / "BITOS 06V6"
+    config = root / "bitos" / "system" / "Config"
+    temp = root / "bitos" / "system" / "Temp" / "updates"
+    backup = temp / "rollback_test"
+    saved = backup / "files" / "main.pyw"
+    saved.parent.mkdir(parents=True)
+    config.mkdir(parents=True)
+    saved.write_text("stable version", encoding="utf-8")
+    (backup / "backup_index.json").write_text(
+        json.dumps({"items": [{"path": "main.pyw", "existed": True}]}), encoding="utf-8"
+    )
+    (root / "main.pyw").write_text("broken version", encoding="utf-8")
+    guard = config / "update_boot_guard.json"
+    guard.write_text(json.dumps({"attempts": 0, "backup_dir": str(backup)}), encoding="utf-8")
+
+    assert check_boot_guard(root) is None
+    assert check_boot_guard(root) is None
+    warning = check_boot_guard(root)
+    assert "восстановлен" in warning
+    assert (root / "main.pyw").read_text(encoding="utf-8") == "stable version"
+    assert not guard.exists()

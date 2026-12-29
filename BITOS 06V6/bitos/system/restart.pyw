@@ -1,132 +1,261 @@
 # -*- coding: utf-8 -*-
-import os, sys, time, shutil, zipfile, subprocess, platform
+"""Safe BITOS 06V6 updater helper. Runs after the main UI process exits."""
+from __future__ import annotations
 
-BASE_PATH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TEMP_DIR = os.path.join(BASE_PATH, "system", "Temp", "updates")
+import ctypes
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+
+INSTALL_ROOT = Path(__file__).resolve().parents[2]
+SYSTEM_ROOT = INSTALL_ROOT / "bitos" / "system"
+TEMP_ROOT = SYSTEM_ROOT / "Temp" / "updates"
+CONFIG_ROOT = SYSTEM_ROOT / "Config"
+MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
+MAX_FILES = 5000
+ROOT_FILES = {
+    "main.pyw", "bitos/__init__.py", "bitos/system/restart.pyw",
+    "bitos/system/Installer.pyw", "bitos/system/BITOSterm.pyw",
+}
+MANAGED_DIRS = (
+    "bitos/server/", "bitos/ui/", "bitos/system/Sounds/",
+    "bitos/system/Config/wallpapers/",
+)
+
+
+def is_managed(path: str) -> bool:
+    path = str(path).replace("\\", "/").strip("/")
+    if not path or path.startswith("/") or any(part in ("", ".", "..") for part in path.split("/")):
+        return False
+    return (
+        path in ROOT_FILES
+        or (path.endswith(".bip") and "/" not in path)
+        or any(path.startswith(prefix) for prefix in MANAGED_DIRS)
+    )
+
+
+def safe_target(relative: str) -> Path:
+    relative = str(relative).replace("\\", "/")
+    if not is_managed(relative):
+        raise RuntimeError("Обновление содержит запрещённый путь: " + str(relative))
+    target = INSTALL_ROOT / relative
+    current = INSTALL_ROOT
+    for part in Path(relative).parts:
+        current = current / part
+        if current.is_symlink():
+            raise RuntimeError("Обнаружена символическая ссылка в пути обновления")
+    target.resolve().relative_to(INSTALL_ROOT.resolve())
+    return target
+
+
+def atomic_write(path: Path, payload: bytes):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".bitos-update-" + os.urandom(6).hex())
+    try:
+        with temp.open("xb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def wait_for_parent(pid: int):
+    if pid <= 0:
+        return
+    if os.name == "nt":
+        handle = ctypes.windll.kernel32.OpenProcess(0x00100000, False, pid)
+        if handle:
+            try:
+                ctypes.windll.kernel32.WaitForSingleObject(handle, 30000)
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        time.sleep(0.5)
+        return
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.25)
+
+
+def managed_files():
+    found = set()
+    for relative in ROOT_FILES:
+        candidate = INSTALL_ROOT / relative
+        if candidate.is_file() and not candidate.is_symlink():
+            found.add(relative)
+    for candidate in INSTALL_ROOT.glob("*.bip"):
+        if candidate.is_file() and not candidate.is_symlink():
+            found.add(candidate.name)
+    for prefix in MANAGED_DIRS:
+        folder = INSTALL_ROOT / prefix
+        if not folder.is_dir() or folder.is_symlink():
+            continue
+        for candidate in folder.rglob("*"):
+            if candidate.is_file() and not candidate.is_symlink():
+                found.add(candidate.relative_to(INSTALL_ROOT).as_posix())
+    return sorted(found)
+
+
+def create_backup():
+    TEMP_ROOT.mkdir(parents=True, exist_ok=True)
+    backup_dir = TEMP_ROOT / ("rollback_" + time.strftime("%Y%m%d_%H%M%S") + "_" + os.urandom(3).hex())
+    files_dir = backup_dir / "files"
+    files_dir.mkdir(parents=True)
+    items = []
+    for relative in managed_files():
+        source = safe_target(relative)
+        saved = files_dir / relative
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, saved)
+        items.append({"path": relative, "existed": True})
+    index = {"schema": 1, "created_at": time.time(), "items": items}
+    (backup_dir / "backup_index.json").write_text(
+        json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return backup_dir, set(managed_files())
+
+
+def rollback(backup_dir: Path, before: set[str]):
+    files_dir = backup_dir / "files"
+    for relative in sorted(before):
+        target = safe_target(relative)
+        saved = files_dir / relative
+        if not saved.is_file():
+            raise RuntimeError("Не найдена резервная копия: " + relative)
+        atomic_write(target, saved.read_bytes())
+        try:
+            shutil.copystat(saved, target)
+        except OSError:
+            pass
+    for relative in set(managed_files()) - before:
+        target = safe_target(relative)
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def apply_archive(archive_path: Path):
+    if not archive_path.is_file():
+        raise FileNotFoundError("Архив обновления не найден")
+    if archive_path.stat().st_size > MAX_ARCHIVE_BYTES:
+        raise RuntimeError("Архив обновления превышает допустимый размер")
+    with zipfile.ZipFile(archive_path, "r") as archive:
+        if len(archive.infolist()) > MAX_FILES:
+            raise RuntimeError("Слишком много файлов в архиве")
+        if archive.testzip():
+            raise RuntimeError("ZIP-архив повреждён")
+        manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+        if manifest.get("schema") != 1 or not isinstance(manifest.get("files"), dict):
+            raise RuntimeError("Неподдерживаемый манифест обновления")
+        total = sum(item.file_size for item in archive.infolist())
+        if total > MAX_ARCHIVE_BYTES:
+            raise RuntimeError("Распакованный пакет превышает допустимый размер")
+        updates = {}
+        for relative, expected_sha in manifest["files"].items():
+            target = safe_target(relative)
+            member = "payload/" + relative
+            try:
+                info = archive.getinfo(member)
+            except KeyError:
+                raise RuntimeError("В архиве отсутствует файл: " + relative)
+            if info.is_dir() or (info.external_attr >> 16) & 0o170000 == 0o120000:
+                raise RuntimeError("Ссылки и каталоги в payload запрещены")
+            payload = archive.read(member)
+            if hashlib.sha256(payload).hexdigest() != expected_sha:
+                raise RuntimeError("SHA-256 не совпал: " + relative)
+            updates[relative] = (target, payload)
+        deleted = manifest.get("deleted", [])
+        if not isinstance(deleted, list) or any(not is_managed(item) for item in deleted):
+            raise RuntimeError("Некорректный список удаляемых файлов")
+
+    backup_dir, before = create_backup()
+    previous_manifest = CONFIG_ROOT / "update_manifest.json"
+    previous_manifest_bytes = previous_manifest.read_bytes() if previous_manifest.is_file() else None
+    guard_file = CONFIG_ROOT / "update_boot_guard.json"
+    try:
+        for relative, (target, payload) in updates.items():
+            atomic_write(target, payload)
+        for relative in deleted:
+            target = safe_target(relative)
+            if target.is_file():
+                target.unlink()
+        tracked = manifest.get("tracked_files", [])
+        if not isinstance(tracked, list) or any(not is_managed(item) for item in tracked):
+            raise RuntimeError("Некорректный список файлов манифеста")
+        CONFIG_ROOT.mkdir(parents=True, exist_ok=True)
+        guard = {
+            "schema": 1, "attempts": 0, "backup_dir": str(backup_dir),
+            "commit": str(manifest.get("commit", "")), "created_at": time.time(),
+        }
+        atomic_write(
+            guard_file,
+            json.dumps(guard, ensure_ascii=False, indent=2).encode("utf-8"),
+        )
+        atomic_write(
+            previous_manifest,
+            json.dumps({
+                "schema": 1, "commit": str(manifest.get("commit", "")),
+                "tracked_files": sorted(set(tracked)),
+            }, ensure_ascii=False, indent=2).encode("utf-8"),
+        )
+    except Exception:
+        rollback(backup_dir, before)
+        try:
+            guard_file.unlink(missing_ok=True)
+            if previous_manifest_bytes is None:
+                previous_manifest.unlink(missing_ok=True)
+            else:
+                atomic_write(previous_manifest, previous_manifest_bytes)
+        except OSError:
+            pass
+        raise
+    return backup_dir
+
 
 def main():
-    print("=" * 50)
-    print("УСТАНОВКА ОБНОВЛЕНИЯ BITOS")
-    print("=" * 50)
-    
-    # Ждем чтобы основная программа закрылась
-    print("\nОжидание 10 секунд...")
-    for i in range(10, 0, -1):
-        print(f"Осталось {i} сек...", end='\r')
-        time.sleep(1)
-    print("\n")
-    
-    # Ищем zip файл обновления (берём самый свежий по времени изменения,
-    # а не по алфавитной сортировке имён — иначе можно взять не тот файл)
-    zip_files = [f for f in os.listdir(TEMP_DIR) if f.endswith('.zip')]
-    if not zip_files:
-        print("❌ Файл обновления не найден!")
-        input("Нажмите Enter для выхода...")
-        sys.exit(1)
-    
-    zip_candidates = [os.path.join(TEMP_DIR, f) for f in zip_files]
-    zip_path = max(zip_candidates, key=os.path.getmtime)
-    print(f"📦 Найден файл: {os.path.basename(zip_path)}")
-    
-    # Извлекаем архив
-    extract_path = os.path.join(TEMP_DIR, "extracted")
-    if os.path.exists(extract_path):
-        shutil.rmtree(extract_path)
-    os.makedirs(extract_path)
-    
-    print("📦 Извлечение обновления...")
-    with zipfile.ZipFile(zip_path, 'r') as z:
-        z.extractall(extract_path)
-    
-    # Находим корневую папку модульного проекта. Архив может содержать
-    # директорию репозитория (например, BITOS-main/bitos/).
-    code_path = extract_path
-    candidates = []
-    for root, dirs, files in os.walk(extract_path):
-        dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git")]
-        if "server" in dirs and "ui" in dirs:
-            candidates.append(root)
-            break
-    if candidates:
-        code_path = candidates[0]
-    else:
-        for item in os.listdir(extract_path):
-            full_path = os.path.join(extract_path, item)
-            if os.path.isdir(full_path) and ("BITOS" in item or "06V" in item or item.lower() == "bitos"):
-                code_path = full_path
-                break
+    if len(sys.argv) < 4 or sys.argv[1] != "--apply":
+        raise RuntimeError("Использование: restart.pyw --apply <archive.zip> <parent_pid>")
+    archive_path = Path(sys.argv[2]).resolve()
+    parent_pid = int(sys.argv[3])
+    wait_for_parent(parent_pid)
+    backup_dir = apply_archive(archive_path)
+    launcher = INSTALL_ROOT / "main.pyw"
+    if not launcher.is_file():
+        raise RuntimeError("Не найден стартер BITOS 06V6")
+    try:
+        subprocess.Popen([sys.executable, str(launcher)], cwd=str(INSTALL_ROOT), close_fds=True)
+    except Exception:
+        index = json.loads((backup_dir / "backup_index.json").read_text(encoding="utf-8"))
+        before = {item["path"] for item in index.get("items", [])}
+        rollback(backup_dir, before)
+        raise
 
-    print(f"📁 Папка с кодом: {os.path.basename(code_path)}")
-    
-    # Копируем файлы (пропускаем System для сохранения настроек)
-    print("\n⚙️ Установка файлов...")
-    updated = 0
-    errors = 0
-    
-    for item in os.listdir(code_path):
-        if item.lower() == 'system':
-            print(f"  ⏭ Пропущено: {item}/ (настройки сохранены)")
-            continue
-        
-        src = os.path.join(code_path, item)
-        dst = os.path.join(BASE_PATH, item)
-        
-        try:
-            # Удаляем старый файл/папку
-            if os.path.exists(dst):
-                if os.path.isdir(dst):
-                    shutil.rmtree(dst)
-                else:
-                    os.remove(dst)
-            
-            # Копируем новый
-            if os.path.isdir(src):
-                shutil.copytree(src, dst)
-            else:
-                shutil.copy2(src, dst)
-            
-            print(f"  ✅ {item}")
-            updated += 1
-        except Exception as e:
-            print(f"  ❌ {item}: {e}")
-            errors += 1
-    
-    print(f"\n{'=' * 50}")
-    print(f"✅ Установлено: {updated} файлов")
-    if errors > 0:
-        print(f"❌ Ошибок: {errors}")
-    print(f"{'=' * 50}")
-    
-    # Удаляем архив и временные файлы
-    try:
-        os.remove(zip_path)
-        if os.path.exists(extract_path):
-            shutil.rmtree(extract_path)
-    except:
-        pass
-    
-    # Перезагрузка
-    print("\n🔄 Перезагрузка через 5 секунд...")
-    time.sleep(5)
-    
-    try:
-        if platform.system() == "Windows":
-            subprocess.Popen(["shutdown", "/r", "/t", "3", "/f"], shell=True)
-        else:
-            subprocess.Popen(["reboot"])
-    except Exception as e:
-        print(f"❌ Не удалось перезагрузить: {e}")
-        print("Пожалуйста, перезагрузите систему вручную.")
-        input("Нажмите Enter для выхода...")
-    
-    sys.exit(0)
 
 if __name__ == "__main__":
     try:
         main()
-    except Exception as e:
-        print(f"\n❌ КРИТИЧЕСКАЯ ОШИБКА: {e}")
-        import traceback
-        traceback.print_exc()
-        input("\nНажмите Enter для выхода...")
-        sys.exit(1)
+    except Exception as exc:
+        try:
+            log_dir = SYSTEM_ROOT / "Logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            with (log_dir / "update_error.log").open("a", encoding="utf-8") as stream:
+                stream.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {exc!r}\n")
+        except Exception:
+            pass
+        raise

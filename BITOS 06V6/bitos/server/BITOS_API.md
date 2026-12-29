@@ -45,6 +45,9 @@ system can also mute all API calls from one app or disable the API globally.
 | `bitos.services.sound.play(name)` | `service.sound` | Play an allow-listed bundled BITOS sound |
 | `bitos.services.monitor.snapshot()` | `service.monitor` | Read a one-shot battery/removable-drive snapshot |
 | `bitos.events.emit(event, **payload)` | `events.emit` | Publish a JSON event to in-process BITOS API subscribers |
+| `bitos.apps.list()` | `apps.list` | List installed BIP apps using safe metadata only |
+| `bitos.system.diagnostics()` | `system.diagnostics` | Read-only checks of BITOS services, folders, API state, installed BIP app files and updater scope |
+| `bitos.apps.launch(app_id)` | `apps.launch` | Launch one installed BIP app through BITOS; requires a separate permission |
 
 ## In-process server API
 
@@ -66,6 +69,9 @@ not internal BITOS manager objects. Unknown services and paths are rejected.
   traversal, and symlink escapes are rejected.
 - The API accepts only explicit method names and known parameter types.
 - Each capability defaults to `ask`; prompt failures and unavailable prompts fail closed.
+- System diagnostics are read-only and do not execute, repair, delete or modify files.
+- App discovery and app launching are separate capabilities. Launching is limited
+  to installed BIP app IDs; an app cannot launch itself through this API.
 - Audit records redact token, password, secret, PIN and content fields.
 - API transport is stopped when the launched BIP process exits or BITOS shuts down.
 

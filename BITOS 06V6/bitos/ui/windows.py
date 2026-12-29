@@ -4276,7 +4276,7 @@ class SettingsWindow:
     def _create_updates_tab(self, parent):
         tk.Label(parent, text="Обновления BITOS", font=('Segoe UI', 16, 'bold'),
                  bg='#1F1F1F', fg='white').pack(anchor='w', pady=(0, 12))
-        tk.Label(parent, text="Проверка запускается только по запросу пользователя. На уровнях 75% и 100% автоматических проверок нет.",
+        tk.Label(parent, text="Проверка через GitHub API. Загружаются новые и изменённые файлы только BITOS 06V6; настройки, приложения и пользовательские данные сохраняются.",
                  bg='#1F1F1F', fg='#A0A0A0', wraplength=560, justify='left').pack(anchor='w', pady=5)
         self.update_manager = UpdateManager(self.bitos)
         self.update_status = tk.Label(parent, text="Проверка ещё не выполнялась", bg='#1F1F1F', fg='#E0E0E0',

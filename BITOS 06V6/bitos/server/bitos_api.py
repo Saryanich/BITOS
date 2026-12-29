@@ -284,7 +284,7 @@ class BITOSAPI:
     CAPABILITIES = frozenset({
         "files.read", "files.write", "data.read", "data.write",
         "system.log", "system.audit", "service.sound", "service.monitor",
-        "events.emit",
+        "events.emit", "apps.list", "apps.launch", "system.diagnostics",
     })
     PROTECTED_CAPABILITIES = frozenset({
         "system.serial_number", "system.secrets", "system.security_settings",
@@ -881,6 +881,95 @@ class BITOSAPI:
                 "build": str(getattr(self.bitos, "build", "unknown")),
                 "api_version": self.API_VERSION, "app_id": app_id,
             }
+
+        if method == "system.diagnostics":
+            def run_diagnostics():
+                checks = []
+                def check(name, operation):
+                    try:
+                        detail = operation()
+                        checks.append({"name": name, "ok": True, "details": str(detail)[:180]})
+                    except Exception as exc:
+                        checks.append({"name": name, "ok": False, "details": str(exc)[:180]})
+                paths = getattr(self.bitos, "system_paths", {})
+                for key in ("root", "config", "security", "logs", "temp", "desktop_files", "apps", "sounds"):
+                    check("Папка системы: " + key,
+                          lambda key=key: "доступна" if Path(paths[key]).is_dir()
+                          else (_ for _ in ()).throw(BITOSAPIError("Каталог отсутствует")))
+                ui = getattr(self.bitos, "ui_manager", None)
+                check("UI: размеры и шрифты", lambda: "готово" if ui and isinstance(ui.get_sizes(), dict)
+                      and isinstance(ui.get_fonts(), dict) else (_ for _ in ()).throw(BITOSAPIError("UI недоступен")))
+                check("UI: цветовая схема", lambda: "готово" if ui and isinstance(ui.get_colors(), dict)
+                      else (_ for _ in ()).throw(BITOSAPIError("Цветовая схема недоступна")))
+                security = getattr(self.bitos, "security", None)
+                check("Служба безопасности", lambda: "готово" if security and
+                      isinstance(security.get_session_summary(), dict)
+                      else (_ for _ in ()).throw(BITOSAPIError("SecurityManager недоступен")))
+                errors = getattr(self.bitos, "error_manager", None)
+                check("Журнал ошибок", lambda: "готово" if errors and
+                      isinstance(errors.get_statistics(), dict)
+                      else (_ for _ in ()).throw(BITOSAPIError("ErrorManager недоступен")))
+                tasks = getattr(self.bitos, "task_manager", None)
+                check("Фоновые задачи", lambda: "готово" if tasks and callable(getattr(tasks, "submit", None))
+                      else (_ for _ in ()).throw(BITOSAPIError("Пул задач недоступен")))
+                check("Серверный BITOS API", lambda: "включён" if self.is_enabled()
+                      else (_ for _ in ()).throw(BITOSAPIError("API отключён")))
+                def inspect_apps():
+                    from bitos.server.updates import BipInstaller
+                    installer = BipInstaller(None, self.bitos)
+                    total, broken = 0, 0
+                    for target_id, info in installer.installed_apps.items():
+                        total += 1
+                        try:
+                            self._validate_app_id(target_id)
+                            app_root = self._app_root(target_id)
+                            main_name = str(info.get("main") or "main.pyw").replace("\\", "/")
+                            main_file = self._safe_relative_path(app_root, main_name)
+                            if not main_file.is_file():
+                                broken += 1
+                        except Exception:
+                            broken += 1
+                    if broken:
+                        raise BITOSAPIError(f"приложений: {total}, повреждено: {broken}")
+                    return f"приложений проверено: {total}, ошибок: 0"
+                check("BIP: целостность установленных приложений", inspect_apps)
+                def inspect_updater():
+                    from bitos.server.updates import UpdateManager
+                    if not UpdateManager._is_managed_path("bitos/server/core.py"):
+                        raise BITOSAPIError("путь обновления ядра не разрешён")
+                    if UpdateManager._is_managed_path("BETA 06V6/bitos/server/core.py"):
+                        raise BITOSAPIError("обновлятор может затронуть старую версию")
+                    return "область обновления ограничена BITOS 06V6"
+                check("Обновлятор: границы 06V6", inspect_updater)
+                good = sum(1 for item in checks if item["ok"])
+                return {"checks": checks, "passed": good, "failed": len(checks) - good}
+            return self.request(app_id, "system.diagnostics", "system.diagnostics", {}, run_diagnostics)
+
+        if method == "apps.list":
+            def list_apps():
+                from bitos.server.updates import BipInstaller
+                installer = BipInstaller(None, self.bitos)
+                return [
+                    {"id": app_id_value, "name": str(info.get("name", app_id_value)),
+                     "version": str(info.get("version", "unknown")),
+                     "icon": str(info.get("icon", "📦"))}
+                    for app_id_value, info in sorted(installer.installed_apps.items())
+                    if isinstance(info, dict)
+                ]
+            return self.request(app_id, "apps.list", "apps.list", {}, list_apps)
+
+        if method == "apps.launch":
+            target_app = params.get("app_id")
+            self._validate_app_id(target_app)
+            if target_app == app_id:
+                raise BITOSAPIError("An app cannot launch itself through the diagnostic API")
+            def launch_app():
+                from bitos.server.updates import BipInstaller
+                ok, message = BipInstaller(None, self.bitos).launch_app(target_app)
+                if not ok:
+                    raise BITOSAPIError(str(message))
+                return {"launched": True, "app_id": target_app, "message": str(message)}
+            return self.request(app_id, "apps.launch", "apps.launch", {"app_id": target_app}, launch_app)
 
         if method in {"files.read", "files.write"}:
             app_root = self._app_root(app_id)

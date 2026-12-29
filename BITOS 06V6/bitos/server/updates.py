@@ -202,6 +202,45 @@ class BipInstaller:
         self.start_menu_apps.append({'id': app_id, 'name': name, 'icon': icon})
         self.save_start_menu_apps()
 
+    def uninstall_app(self, app_id):
+        """Remove one installed BIP package and its BITOS shortcuts."""
+        try:
+            BITOSAPI._validate_app_id(app_id)
+        except BITOSAPIError:
+            raise ValueError("Некорректный ID приложения")
+        info = self.installed_apps.get(app_id)
+        if not info:
+            raise ValueError("Приложение не найдено")
+        apps_root = Path(self.apps_path)
+        if apps_root.is_symlink():
+            raise ValueError("Каталог Apps не может быть символической ссылкой")
+        app_root = apps_root / app_id
+        BITOSAPI._reject_link_components(apps_root, app_root)
+        app_root.resolve().relative_to(apps_root.resolve())
+        api = getattr(self.bitos, "api", None)
+        if api is not None:
+            try:
+                api.stop_transport_for_app(app_id)
+            except Exception:
+                pass
+        if app_root.exists():
+            shutil.rmtree(app_root)
+        self.installed_apps.pop(app_id, None)
+        self.start_menu_apps = [item for item in self.start_menu_apps
+                                if isinstance(item, dict) and item.get("id") != app_id]
+        self.save_installed()
+        self.save_start_menu_apps()
+        shortcut_file = Path(self.bitos.system_paths["config"]) / "desktop_shortcuts.json"
+        try:
+            shortcuts = json.loads(shortcut_file.read_text(encoding="utf-8")) if shortcut_file.is_file() else []
+            if isinstance(shortcuts, list):
+                shortcuts = [item for item in shortcuts
+                             if not (isinstance(item, dict) and item.get("command") == f"bip:{app_id}")]
+                shortcut_file.write_text(json.dumps(shortcuts, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+        return f"Приложение {info.get('name', app_id)} удалено"
+
     def launch_app(self, app_id):
         try:
             BITOSAPI._validate_app_id(app_id)
@@ -285,12 +324,24 @@ class BipInstaller:
             return False, f"Не удалось запустить приложение: {e}"
 
 class UpdateManager:
-    """Менеджер обновлений BITOS через GitHub Releases"""
+    """Safe GitHub-tree updater for BITOS 06V6 only.
+
+    The GitHub tree is pinned to one commit. Only managed program files are
+    downloaded; user data, settings, logs, installed apps and desktop files
+    are never included in an update payload.
+    """
+    API_TREE_URL = "https://api.github.com/repos/Saryanich/BITOS/git/trees/main?recursive=1"
+    RAW_BASE = "https://raw.githubusercontent.com/Saryanich/BITOS/{commit}/BITOS%2006V6/"
+    ROOT_FILES = frozenset({"main.pyw", "bitos/__init__.py",
+                            "bitos/system/restart.pyw", "bitos/system/Installer.pyw",
+                            "bitos/system/BITOSterm.pyw"})
+    MANAGED_DIRS = ("bitos/server/", "bitos/ui/", "bitos/system/Sounds/",
+                    "bitos/system/Config/wallpapers/")
+
     def __init__(self, bitos):
         self.bitos = bitos
-        self.current_version_raw = getattr(bitos, 'version', "06V6")
+        self.current_version_raw = getattr(bitos, "version", "06V6")
         self.current_version = self._normalize_version(self.current_version_raw)
-        self.repo_url = "https://api.github.com/repos/Saryanich/BITOS/releases/latest"
         self.latest_version = None
         self.latest_version_raw = None
         self.download_url = None
@@ -300,171 +351,378 @@ class UpdateManager:
         self.is_installing = False
         self.download_progress = 0
         self.check_in_progress = False
-        
-        self.temp_dir = os.path.join(bitos.system_paths["temp"], "updates")
-        self.status_file = os.path.join(bitos.system_paths["config"], "update_status.json")
-        os.makedirs(self.temp_dir, exist_ok=True)
+        self.install_root = Path(__file__).resolve().parents[2]
+        self.temp_dir = Path(bitos.system_paths["temp"]) / "updates"
+        self.status_file = Path(bitos.system_paths["config"]) / "update_status.json"
+        self.manifest_file = Path(bitos.system_paths["config"]) / "update_manifest.json"
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
         self.status = self._load_status()
+        self.remote_commit = None
+        self.remote_files = {}
+        self.pending_files = []
+        self.pending_deleted = []
 
-    def _normalize_version(self, version):
-        v = str(version).replace('v', '').replace('V', '.').replace('_', '.').strip()
-        parts = v.split('.')
-        norm = []
-        for p in parts:
+    @staticmethod
+    def _normalize_version(version):
+        value = str(version).replace("v", "").replace("V", ".").replace("_", ".").strip()
+        parts = value.split(".")
+        normalized = []
+        for part in parts:
             try:
-                norm.append(str(int(p)))
+                normalized.append(str(int(part)))
             except ValueError:
-                norm.append(p)
-        return '.'.join(norm)
+                normalized.append(part)
+        return ".".join(normalized)
 
     def _parse_version_parts(self, version):
-        parts = self._normalize_version(version).split('.')
-        res = []
-        for p in parts:
+        result = []
+        for part in self._normalize_version(version).split("."):
             try:
-                res.append(int(p))
+                result.append(int(part))
             except ValueError:
-                res.append(p)
-        return res
+                result.append(part)
+        return result
 
-    def _compare_versions(self, v1, v2):
-        p1, p2 = self._parse_version_parts(v1), self._parse_version_parts(v2)
-        for i in range(max(len(p1), len(p2))):
-            a = p1[i] if i < len(p1) else 0
-            b = p2[i] if i < len(p2) else 0
-            if isinstance(a, int) and isinstance(b, int):
-                if a > b: return 1
-                if a < b: return -1
+    def _compare_versions(self, first, second):
+        a, b = self._parse_version_parts(first), self._parse_version_parts(second)
+        for index in range(max(len(a), len(b))):
+            left = a[index] if index < len(a) else 0
+            right = b[index] if index < len(b) else 0
+            if isinstance(left, int) and isinstance(right, int):
+                if left != right:
+                    return 1 if left > right else -1
             else:
-                sa, sb = str(a).lower(), str(b).lower()
-                if sa > sb: return 1
-                if sa < sb: return -1
+                ls, rs = str(left).lower(), str(right).lower()
+                if ls != rs:
+                    return 1 if ls > rs else -1
         return 0
 
+    @classmethod
+    def _is_managed_path(cls, path):
+        path = str(path).replace("\\", "/").strip("/")
+        if not path or path.startswith("/") or any(part in ("", ".", "..") for part in path.split("/")):
+            return False
+        return path in cls.ROOT_FILES or path.endswith(".bip") and "/" not in path or any(
+            path.startswith(prefix) for prefix in cls.MANAGED_DIRS
+        )
+
+    @staticmethod
+    def _git_blob_sha(content):
+        import hashlib
+        payload = content if isinstance(content, bytes) else str(content).encode("utf-8")
+        header = f"blob {len(payload)}\0".encode("ascii")
+        return hashlib.sha1(header + payload).hexdigest()
+
+    def _load_json_file(self, path, default):
+        try:
+            value = json.loads(Path(path).read_text(encoding="utf-8"))
+            return value if isinstance(value, type(default)) else default
+        except (OSError, ValueError, TypeError):
+            return default
+
     def _load_status(self):
-        if os.path.exists(self.status_file):
-            try:
-                with open(self.status_file, 'r', encoding='utf-8') as f:
-                    return json.load(f)
-            except Exception:
-                pass
-        return {}
+        return self._load_json_file(self.status_file, {})
 
     def _save_status(self):
+        self._atomic_json(self.status_file, self.status)
+
+    @staticmethod
+    def _atomic_json(path, value):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(path.name + ".tmp-" + os.urandom(6).hex())
         try:
-            with open(self.status_file, 'w', encoding='utf-8') as f:
-                json.dump(self.status, f, indent=4, ensure_ascii=False)
-        except Exception:
-            pass
+            with temp.open("x", encoding="utf-8") as stream:
+                json.dump(value, stream, indent=2, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, path)
+        finally:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _dispatch(self, callback, *args):
+        if not callback:
+            return
+        manager = getattr(self.bitos, "task_manager", None)
+        if manager:
+            manager._dispatch(callback, *args)
+        else:
+            callback(*args)
 
     def check_for_updates(self, callback=None):
-        """Manual update check. Network I/O runs on BITOS's adaptive worker pool."""
+        """Compare local managed files with one immutable GitHub commit."""
         if not REQUESTS_AVAILABLE:
-            if callback:
-                callback(False, None, None, None, "requests не установлен")
+            self._dispatch(callback, False, None, None, None, "requests не установлен")
             return None
         if self.check_in_progress:
             return None
         self.check_in_progress = True
 
         def run():
-            response = requests.get(self.repo_url, timeout=8, headers={"User-Agent": "BITOS-Updater"})
-            if response.status_code != 200:
-                raise RuntimeError(f"HTTP {response.status_code}")
-            data = response.json()
-            tag = data.get("tag_name", "").replace("v", "").strip()
-            latest = self._normalize_version(tag)
-            download_url = data.get("zipball_url")
-            notes = data.get("body", "")
-            available = self._compare_versions(latest, self.current_version) > 0
-            return available, tag, download_url, notes
+            headers = {"User-Agent": "BITOS-06V6-Updater",
+                       "Accept": "application/vnd.github+json"}
+            commit_response = requests.get(
+                "https://api.github.com/repos/Saryanich/BITOS/commits/main",
+                timeout=20, headers=headers
+            )
+            commit_response.raise_for_status()
+            commit_data = commit_response.json()
+            commit = str(commit_data.get("sha", "")).strip()
+            tree_sha = str(commit_data.get("commit", {}).get("tree", {}).get("sha", "")).strip()
+            if not commit or not tree_sha:
+                raise RuntimeError("GitHub не вернул SHA коммита или дерева")
+            tree_response = requests.get(
+                f"https://api.github.com/repos/Saryanich/BITOS/git/trees/{tree_sha}?recursive=1",
+                timeout=30, headers=headers
+            )
+            tree_response.raise_for_status()
+            data = tree_response.json()
+            if data.get("truncated"):
+                raise RuntimeError("GitHub вернул неполное дерево репозитория")
+            remote = {}
+            for entry in data.get("tree", []):
+                if entry.get("type") != "blob":
+                    continue
+                full_path = str(entry.get("path", ""))
+                prefix = "BITOS 06V6/"
+                if not full_path.startswith(prefix):
+                    continue
+                relative = full_path[len(prefix):]
+                if self._is_managed_path(relative):
+                    remote[relative] = str(entry.get("sha", ""))
+            if not remote:
+                raise RuntimeError("В GitHub не найдены файлы BITOS 06V6")
+            manifest = self._load_json_file(self.manifest_file, {})
+            old_tracked = set(manifest.get("tracked_files", [])) if isinstance(manifest, dict) else set()
+            changed = []
+            for relative, remote_sha in remote.items():
+                local = self.install_root / relative
+                try:
+                    if not local.is_file() or local.is_symlink():
+                        changed.append(relative)
+                    else:
+                        payload = local.read_bytes()
+                        if self._git_blob_sha(payload) != remote_sha:
+                            changed.append(relative)
+                except OSError:
+                    changed.append(relative)
+            deleted = sorted(old_tracked - set(remote))
+            return commit, remote, sorted(changed), deleted
 
         def completed(result):
             self.check_in_progress = False
-            available, tag, download_url, notes = result
-            self.latest_version_raw = tag
-            self.latest_version = self._normalize_version(tag)
-            self.download_url = download_url
-            self.release_notes = notes
-            self.update_available = available
-            self.status.update({"update_available": available, "latest_version": tag,
-                                "checked_at": datetime.now().isoformat()})
+            commit, remote, changed, deleted = result
+            self.remote_commit, self.remote_files = commit, remote
+            self.pending_files, self.pending_deleted = changed, deleted
+            self.latest_version_raw = "06V6+" + commit[:7]
+            self.latest_version = self.latest_version_raw
+            self.download_url = commit
+            self.update_available = bool(changed or deleted)
+            self.release_notes = (f"Коммит {commit[:7]}; новых/изменённых файлов: {len(changed)}, "
+                                  f"удалённых файлов: {len(deleted)}")
+            self.status.update({
+                "update_available": self.update_available,
+                "latest_version": self.latest_version_raw,
+                "commit": commit,
+                "changed_files": len(changed),
+                "deleted_files": len(deleted),
+                "checked_at": datetime.now().isoformat(),
+            })
+            if not self.update_available:
+                self._atomic_json(self.manifest_file, {
+                    "schema": 1, "commit": commit, "tracked_files": sorted(remote)
+                })
             self._save_status()
-            if callback:
-                callback(available, tag, download_url, notes, None)
+            self._dispatch(callback, self.update_available, self.latest_version_raw,
+                           commit, self.release_notes, None)
 
         def failed(exc):
             self.check_in_progress = False
-            if callback:
-                callback(False, None, None, None, str(exc))
+            self._dispatch(callback, False, None, None, None, str(exc))
 
         manager = getattr(self.bitos, "task_manager", None)
         if manager:
             return manager.submit(run, on_success=completed, on_error=failed)
-        def legacy_worker():
-            try: completed(run())
-            except Exception as exc: failed(exc)
-        threading.Thread(target=legacy_worker, daemon=True, name="BITOS-UpdateCheck").start()
+        def worker():
+            try:
+                completed(run())
+            except Exception as exc:
+                failed(exc)
+        threading.Thread(target=worker, daemon=True, name="BITOS-UpdateCheck").start()
         return True
 
     def download_update(self, progress_callback=None, complete_callback=None):
-        """Download a release ZIP on an adaptive worker; UI callbacks are marshalled."""
-        if not self.download_url or not REQUESTS_AVAILABLE:
-            if complete_callback:
-                complete_callback(False, None, "Нет URL загрузки или requests")
+        """Download changed files from the pinned GitHub commit into a verified ZIP."""
+        if not REQUESTS_AVAILABLE or not self.remote_commit or not self.update_available:
+            self._dispatch(complete_callback, False, None, "Сначала проверьте наличие обновлений")
             return None
         if self.is_downloading:
             return None
         self.is_downloading = True
 
         def run():
-            fn = f"update_{self.latest_version_raw or 'latest'}.zip"
-            fp = os.path.join(self.temp_dir, fn)
-            response = requests.get(self.download_url, stream=True, timeout=30)
-            response.raise_for_status()
-            total = int(response.headers.get("content-length", 0) or 0)
-            downloaded = 0
-            last_report = -1
-            with open(fp, "wb") as output:
-                for chunk in response.iter_content(chunk_size=128 * 1024):
-                    if not chunk:
-                        continue
-                    output.write(chunk)
-                    downloaded += len(chunk)
-                    if total > 0 and progress_callback:
-                        value = int(downloaded * 100 / total)
-                        if value != last_report:
-                            last_report = value
-                            self.download_progress = value
-                            manager = getattr(self.bitos, "task_manager", None)
-                            if manager: manager._dispatch(progress_callback, value, f"Загрузка: {value}%")
-                            else: progress_callback(value, f"Загрузка: {value}%")
-            return fp
+            import hashlib
+            from urllib.parse import quote
+            archive_path = self.temp_dir / f"update_{self.remote_commit[:12]}.zip"
+            checksums = {}
+            with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+                total = max(1, len(self.pending_files))
+                for index, relative in enumerate(self.pending_files, 1):
+                    if not self._is_managed_path(relative):
+                        raise RuntimeError("Обновление содержит запрещённый путь")
+                    url = self.RAW_BASE.format(commit=self.remote_commit) + quote(relative, safe="/")
+                    response = requests.get(url, timeout=40, headers={"User-Agent": "BITOS-06V6-Updater"})
+                    response.raise_for_status()
+                    payload = response.content
+                    if self._git_blob_sha(payload) != self.remote_files.get(relative):
+                        raise RuntimeError(f"Git blob SHA не совпал: {relative}")
+                    checksums[relative] = hashlib.sha256(payload).hexdigest()
+                    archive.writestr("payload/" + relative, payload)
+                    self.download_progress = int(index * 90 / total)
+                    self._dispatch(progress_callback, self.download_progress,
+                                   f"Загрузка файлов: {index}/{total}")
+                manifest = {
+                    "schema": 1, "commit": self.remote_commit, "version": self.latest_version_raw,
+                    "files": checksums, "deleted": self.pending_deleted,
+                    "tracked_files": sorted(self.remote_files),
+                }
+                archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+            with zipfile.ZipFile(archive_path, "r") as check:
+                bad = check.testzip()
+                if bad:
+                    raise RuntimeError(f"Повреждён ZIP-архив: {bad}")
+            self.package_path = str(archive_path)
+            return str(archive_path)
 
-        def completed(fp):
+        def completed(path):
             self.is_downloading = False
             self.download_progress = 100
-            if complete_callback:
-                complete_callback(True, fp, None)
+            self._dispatch(progress_callback, 100, "Пакет обновления проверен")
+            self._dispatch(complete_callback, True, path, None)
 
         def failed(exc):
             self.is_downloading = False
-            if complete_callback:
-                complete_callback(False, None, str(exc))
+            self._dispatch(complete_callback, False, None, str(exc))
 
         manager = getattr(self.bitos, "task_manager", None)
         if manager:
             return manager.submit(run, on_success=completed, on_error=failed)
-        def legacy_worker():
-            try: completed(run())
-            except Exception as exc: failed(exc)
-        threading.Thread(target=legacy_worker, daemon=True, name="BITOS-UpdateDownload").start()
+        def worker():
+            try:
+                completed(run())
+            except Exception as exc:
+                failed(exc)
+        threading.Thread(target=worker, daemon=True, name="BITOS-UpdateDownload").start()
         return True
 
-    def install_update(self):
-        """Строгий запуск внешнего restart.pyw для применения обновления"""
-        restart_script = os.path.join(self.bitos.system_paths["root"], "restart.pyw")
-        if os.path.exists(restart_script):
-            subprocess.Popen([sys.executable, restart_script])
-            sys.exit(0)
+    def install_update(self, archive_path=None):
+        """Start the isolated updater; it applies files after BITOS exits."""
+        archive_path = str(archive_path or getattr(self, "package_path", "") or "")
+        if not archive_path or not os.path.isfile(archive_path):
+            raise FileNotFoundError("Пакет обновления не найден")
+        restart_script = Path(self.bitos.system_paths["root"]) / "restart.pyw"
+        if not restart_script.is_file():
+            raise FileNotFoundError("Установщик обновления restart.pyw не найден")
+        self.is_installing = True
+        subprocess.Popen(
+            [sys.executable, str(restart_script), "--apply", archive_path, str(os.getpid())],
+            cwd=str(self.install_root),
+            close_fds=True,
+        )
+        shutdown = getattr(self.bitos, "_shutdown_callback", None)
+        if callable(shutdown):
+            shutdown()
+            return True
+        raise SystemExit(0)
+
+
+def _rollback_update_backup(install_root, backup_dir):
+    """Restore the exact pre-update state recorded by restart.pyw."""
+    root = Path(install_root).resolve()
+    backup = Path(backup_dir).resolve()
+    temp_root = (root / "bitos" / "system" / "Temp" / "updates").resolve()
+    try:
+        backup.relative_to(temp_root)
+    except ValueError:
+        raise RuntimeError("Недопустимый путь резервной копии обновления")
+    index_file = backup / "backup_index.json"
+    index = json.loads(index_file.read_text(encoding="utf-8"))
+    items = index.get("items", [])
+    if not isinstance(items, list):
+        raise RuntimeError("Повреждён индекс резервной копии")
+    restored = set()
+    for item in reversed(items):
+        relative = str(item.get("path", ""))
+        if not UpdateManager._is_managed_path(relative):
+            raise RuntimeError("Повреждён индекс резервной копии")
+        restored.add(relative)
+        target = root / relative
+        saved = backup / "files" / relative
+        if item.get("existed"):
+            if not saved.is_file():
+                raise RuntimeError(f"Файл резервной копии отсутствует: {relative}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temp = target.with_name(target.name + ".rollback-" + os.urandom(5).hex())
+            shutil.copy2(saved, temp)
+            os.replace(temp, target)
+        else:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+    for prefix in UpdateManager.MANAGED_DIRS:
+        folder = root / prefix
+        if folder.is_dir() and not folder.is_symlink():
+            for candidate in folder.rglob("*"):
+                if candidate.is_file() and not candidate.is_symlink():
+                    relative = candidate.relative_to(root).as_posix()
+                    if relative not in restored:
+                        try:
+                            candidate.unlink()
+                        except OSError:
+                            pass
+    for candidate in root.glob("*.bip"):
+        if candidate.name not in restored:
+            try:
+                candidate.unlink()
+            except OSError:
+                pass
+
+
+def check_boot_guard(install_root):
+    """Count failed post-update starts and roll back after three attempts."""
+    root = Path(install_root).resolve()
+    config = root / "bitos" / "system" / "Config"
+    guard_file = config / "update_boot_guard.json"
+    if not guard_file.is_file():
+        return None
+    try:
+        guard = json.loads(guard_file.read_text(encoding="utf-8"))
+        attempts = int(guard.get("attempts", 0)) + 1
+        guard["attempts"] = attempts
+        if attempts >= 3:
+            _rollback_update_backup(root, guard["backup_dir"])
+            guard_file.unlink(missing_ok=True)
+            return "После обновления обнаружены повторные ошибки запуска. BITOS восстановлен из резервной копии."
+        UpdateManager._atomic_json(guard_file, guard)
+        return None
+    except Exception as exc:
+        try:
+            guard_file.rename(guard_file.with_suffix(".corrupt"))
+        except OSError:
+            pass
+        return f"Не удалось проверить защиту обновления: {exc}"
+
+
+def mark_boot_success(install_root):
+    """Clear the pending boot guard after the desktop remains stable."""
+    root = Path(install_root).resolve()
+    guard_file = root / "bitos" / "system" / "Config" / "update_boot_guard.json"
+    try:
+        guard_file.unlink(missing_ok=True)
+        return True
+    except OSError:
         return False
