@@ -34,11 +34,27 @@ def is_managed(path: str) -> bool:
     path = str(path).replace("\\", "/").strip("/")
     if not path or path.startswith("/") or any(part in ("", ".", "..") for part in path.split("/")):
         return False
-    return (
-        path in ROOT_FILES
-        or (path.endswith(".bip") and "/" not in path)
-        or any(path.startswith(prefix) for prefix in MANAGED_DIRS)
-    )
+    if "/" not in path:
+        return path.endswith((".py", ".pyw", ".bip"))
+    if not path.startswith("bitos/"):
+        return False
+    parts = path.split("/")
+    if len(parts) >= 3 and parts[1] == "system":
+        if parts[2] in {"Apps", "DesktopFile", "Logs", "Security", "Temp"}:
+            return False
+        if parts[2] == "Config":
+            return len(parts) >= 4 and parts[3] == "wallpapers"
+    return True
+
+
+def is_excluded_dir(relative: str) -> bool:
+    parts = str(relative).replace("\\", "/").strip("/").split("/")
+    if len(parts) >= 3 and parts[:2] == ["bitos", "system"]:
+        if parts[2] in {"Apps", "DesktopFile", "Logs", "Security", "Temp"}:
+            return True
+        if parts[2] == "Config":
+            return len(parts) >= 4 and parts[3] != "wallpapers"
+    return False
 
 
 def safe_target(relative: str) -> Path:
@@ -94,20 +110,20 @@ def wait_for_parent(pid: int):
 
 def managed_files():
     found = set()
-    for relative in ROOT_FILES:
-        candidate = INSTALL_ROOT / relative
-        if candidate.is_file() and not candidate.is_symlink():
-            found.add(relative)
-    for candidate in INSTALL_ROOT.glob("*.bip"):
-        if candidate.is_file() and not candidate.is_symlink():
+    package_root = INSTALL_ROOT / "bitos"
+    if package_root.is_dir() and not package_root.is_symlink():
+        for current, directories, filenames in os.walk(package_root):
+            relative_dir = Path(current).relative_to(INSTALL_ROOT).as_posix()
+            directories[:] = [name for name in directories
+                              if not is_excluded_dir(relative_dir + "/" + name)]
+            for filename in filenames:
+                candidate = Path(current) / filename
+                relative = candidate.relative_to(INSTALL_ROOT).as_posix()
+                if is_managed(relative) and not candidate.is_symlink():
+                    found.add(relative)
+    for candidate in INSTALL_ROOT.iterdir():
+        if candidate.is_file() and is_managed(candidate.name) and not candidate.is_symlink():
             found.add(candidate.name)
-    for prefix in MANAGED_DIRS:
-        folder = INSTALL_ROOT / prefix
-        if not folder.is_dir() or folder.is_symlink():
-            continue
-        for candidate in folder.rglob("*"):
-            if candidate.is_file() and not candidate.is_symlink():
-                found.add(candidate.relative_to(INSTALL_ROOT).as_posix())
     return sorted(found)
 
 

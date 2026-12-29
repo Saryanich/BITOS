@@ -19,32 +19,45 @@ def _managed_path(relative: str) -> bool:
     relative = str(relative).replace("\\", "/").strip("/")
     if not relative or relative.startswith("/") or any(part in ("", ".", "..") for part in relative.split("/")):
         return False
-    return (
-        relative in {"main.pyw", "bitos/__init__.py", "bitos/system/restart.pyw",
-                     "bitos/system/Installer.pyw", "bitos/system/BITOSterm.pyw"}
-        or (relative.endswith(".bip") and "/" not in relative)
-        or relative.startswith(("bitos/server/", "bitos/ui/", "bitos/system/Sounds/",
-                                "bitos/system/Config/wallpapers/"))
-    )
+    if "/" not in relative:
+        return relative.endswith((".py", ".pyw", ".bip"))
+    if not relative.startswith("bitos/"):
+        return False
+    parts = relative.split("/")
+    if len(parts) >= 3 and parts[1] == "system":
+        if parts[2] in {"Apps", "DesktopFile", "Logs", "Security", "Temp"}:
+            return False
+        if parts[2] == "Config":
+            return len(parts) >= 4 and parts[3] == "wallpapers"
+    return True
+
+
+def _excluded_dir(relative: str) -> bool:
+    parts = str(relative).replace("\\", "/").strip("/").split("/")
+    if len(parts) >= 3 and parts[:2] == ["bitos", "system"]:
+        if parts[2] in {"Apps", "DesktopFile", "Logs", "Security", "Temp"}:
+            return True
+        if parts[2] == "Config":
+            return len(parts) >= 4 and parts[3] != "wallpapers"
+    return False
 
 
 def _managed_files(root: Path):
     found = set()
-    for relative in ("main.pyw", "bitos/__init__.py", "bitos/system/restart.pyw",
-                     "bitos/system/Installer.pyw", "bitos/system/BITOSterm.pyw"):
-        item = root / relative
-        if item.is_file() and not item.is_symlink():
-            found.add(relative)
-    for item in root.glob("*.bip"):
-        if item.is_file() and not item.is_symlink():
+    package_root = root / "bitos"
+    if package_root.is_dir() and not package_root.is_symlink():
+        for current, directories, filenames in os.walk(package_root):
+            relative_dir = Path(current).relative_to(root).as_posix()
+            directories[:] = [name for name in directories
+                              if not _excluded_dir(relative_dir + "/" + name)]
+            for filename in filenames:
+                item = Path(current) / filename
+                relative = item.relative_to(root).as_posix()
+                if _managed_path(relative) and not item.is_symlink():
+                    found.add(relative)
+    for item in root.iterdir():
+        if item.is_file() and _managed_path(item.name) and not item.is_symlink():
             found.add(item.name)
-    for prefix in ("bitos/server/", "bitos/ui/", "bitos/system/Sounds/",
-                   "bitos/system/Config/wallpapers/"):
-        folder = root / prefix
-        if folder.is_dir() and not folder.is_symlink():
-            for item in folder.rglob("*"):
-                if item.is_file() and not item.is_symlink():
-                    found.add(item.relative_to(root).as_posix())
     return found
 
 

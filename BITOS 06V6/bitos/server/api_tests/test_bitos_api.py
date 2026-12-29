@@ -617,7 +617,8 @@ def test_update_manager_limits_updates_to_06v6_program_files():
     allowed = (
         "main.pyw", "bitos/server/core.py", "bitos/ui/windows.py",
         "bitos/system/Sounds/startup.wav", "bitos/system/Config/wallpapers/buinw1.png",
-        "BIP System Diagnostics.bip",
+        "BIP System Diagnostics.bip", "bitos/system/Services/new_service.py",
+        "bitos/extensions/plug.py",
     )
     blocked = (
         "../main.pyw", "BETA 06V6/bitos/server/core.py", "BITOS 05V6.py",

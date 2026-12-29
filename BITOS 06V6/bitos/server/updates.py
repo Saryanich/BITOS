@@ -432,9 +432,27 @@ class UpdateManager:
         path = str(path).replace("\\", "/").strip("/")
         if not path or path.startswith("/") or any(part in ("", ".", "..") for part in path.split("/")):
             return False
-        return path in cls.ROOT_FILES or path.endswith(".bip") and "/" not in path or any(
-            path.startswith(prefix) for prefix in cls.MANAGED_DIRS
-        )
+        if "/" not in path:
+            return path.endswith((".py", ".pyw", ".bip"))
+        if not path.startswith("bitos/"):
+            return False
+        parts = path.split("/")
+        if len(parts) >= 3 and parts[1] == "system":
+            if parts[2] in {"Apps", "DesktopFile", "Logs", "Security", "Temp"}:
+                return False
+            if parts[2] == "Config":
+                return len(parts) >= 4 and parts[3] == "wallpapers"
+        return True
+
+    @staticmethod
+    def _is_excluded_dir(relative):
+        parts = str(relative).replace("\\", "/").strip("/").split("/")
+        if len(parts) >= 3 and parts[:2] == ["bitos", "system"]:
+            if parts[2] in {"Apps", "DesktopFile", "Logs", "Security", "Temp"}:
+                return True
+            if parts[2] == "Config":
+                return len(parts) >= 4 and parts[3] != "wallpapers"
+        return False
 
     @staticmethod
     def _git_blob_sha(content):
@@ -511,7 +529,7 @@ class UpdateManager:
                 raise RuntimeError("GitHub вернул неполное дерево репозитория")
             remote = {}
             for entry in data.get("tree", []):
-                if entry.get("type") != "blob":
+                if entry.get("type") != "blob" or entry.get("mode") not in {"100644", "100755"}:
                     continue
                 full_path = str(entry.get("path", ""))
                 prefix = "BITOS 06V6/"
@@ -702,19 +720,24 @@ def _rollback_update_backup(install_root, backup_dir):
                 target.unlink(missing_ok=True)
             except OSError:
                 pass
-    for prefix in UpdateManager.MANAGED_DIRS:
-        folder = root / prefix
-        if folder.is_dir() and not folder.is_symlink():
-            for candidate in folder.rglob("*"):
-                if candidate.is_file() and not candidate.is_symlink():
-                    relative = candidate.relative_to(root).as_posix()
-                    if relative not in restored:
-                        try:
-                            candidate.unlink()
-                        except OSError:
-                            pass
-    for candidate in root.glob("*.bip"):
-        if candidate.name not in restored:
+    package_root = root / "bitos"
+    if package_root.is_dir() and not package_root.is_symlink():
+        for current, directories, filenames in os.walk(package_root):
+            relative_dir = Path(current).relative_to(root).as_posix()
+            directories[:] = [
+                name for name in directories
+                if not UpdateManager._is_excluded_dir(relative_dir + "/" + name)
+            ]
+            for filename in filenames:
+                candidate = Path(current) / filename
+                relative = candidate.relative_to(root).as_posix()
+                if UpdateManager._is_managed_path(relative) and relative not in restored:
+                    try:
+                        candidate.unlink()
+                    except OSError:
+                        pass
+    for candidate in root.iterdir():
+        if candidate.is_file() and UpdateManager._is_managed_path(candidate.name) and candidate.name not in restored:
             try:
                 candidate.unlink()
             except OSError:
