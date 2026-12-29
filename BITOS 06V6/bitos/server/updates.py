@@ -4,6 +4,7 @@ import json
 import time
 import shutil
 import zipfile
+import io
 import threading
 import subprocess
 import platform
@@ -502,6 +503,48 @@ class UpdateManager:
         else:
             callback(*args)
 
+    def _fetch_public_snapshot(self, headers=None):
+        """Read the public main branch without consuming the GitHub REST API quota.
+
+        GitHub's Atom commit feed supplies the immutable commit SHA; codeload
+        supplies that exact commit as an archive. Only managed BITOS 06V6
+        files are inspected. This is used when REST API requests are throttled
+        (HTTP 403/429) or temporarily unavailable.
+        """
+        headers = headers or {"User-Agent": "BITOS-06V6-Updater"}
+        feed = _github_get(
+            "https://github.com/Saryanich/BITOS/commits/main.atom",
+            timeout=25, headers=headers
+        )
+        feed.raise_for_status()
+        feed_text = feed.content.decode("utf-8", errors="replace")
+        hashes = re.findall(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", feed_text, re.I)
+        if not hashes:
+            raise RuntimeError("Не удалось получить SHA последнего коммита из GitHub Atom")
+        commit = hashes[0].lower()
+        archive_response = _github_get(
+            f"https://codeload.github.com/Saryanich/BITOS/zip/{commit}",
+            timeout=90, headers=headers
+        )
+        archive_response.raise_for_status()
+        remote = {}
+        with zipfile.ZipFile(io.BytesIO(archive_response.content), "r") as archive:
+            prefix = "BITOS 06V6/"
+            for name in archive.namelist():
+                normalized = name.replace("\\", "/")
+                marker = "/" + prefix
+                position = normalized.find(marker)
+                if position < 0 or normalized.endswith("/"):
+                    continue
+                relative = normalized[position + len(marker):]
+                if not self._is_managed_path(relative):
+                    continue
+                payload = archive.read(name)
+                remote[relative] = self._git_blob_sha(payload)
+        if not remote:
+            raise RuntimeError("В архиве GitHub не найдены файлы BITOS 06V6")
+        return commit, remote
+
     def check_for_updates(self, callback=None):
         """Compare local managed files with one immutable GitHub commit."""
         if self.check_in_progress:
@@ -511,37 +554,45 @@ class UpdateManager:
         def run():
             headers = {"User-Agent": "BITOS-06V6-Updater",
                        "Accept": "application/vnd.github+json"}
-            commit_response = _github_get(
-                "https://api.github.com/repos/Saryanich/BITOS/commits/main",
-                timeout=20, headers=headers
-            )
-            commit_response.raise_for_status()
-            commit_data = commit_response.json()
-            commit = str(commit_data.get("sha", "")).strip()
-            tree_sha = str(commit_data.get("commit", {}).get("tree", {}).get("sha", "")).strip()
-            if not commit or not tree_sha:
-                raise RuntimeError("GitHub не вернул SHA коммита или дерева")
-            tree_response = _github_get(
-                f"https://api.github.com/repos/Saryanich/BITOS/git/trees/{tree_sha}?recursive=1",
-                timeout=30, headers=headers
-            )
-            tree_response.raise_for_status()
-            data = tree_response.json()
-            if data.get("truncated"):
-                raise RuntimeError("GitHub вернул неполное дерево репозитория")
-            remote = {}
-            for entry in data.get("tree", []):
-                if entry.get("type") != "blob" or entry.get("mode") not in {"100644", "100755"}:
-                    continue
-                full_path = str(entry.get("path", ""))
-                prefix = "BITOS 06V6/"
-                if not full_path.startswith(prefix):
-                    continue
-                relative = full_path[len(prefix):]
-                if self._is_managed_path(relative):
-                    remote[relative] = str(entry.get("sha", ""))
-            if not remote:
-                raise RuntimeError("В GitHub не найдены файлы BITOS 06V6")
+            try:
+                commit_response = _github_get(
+                    "https://api.github.com/repos/Saryanich/BITOS/commits/main",
+                    timeout=20, headers=headers
+                )
+                commit_response.raise_for_status()
+                commit_data = commit_response.json()
+                commit = str(commit_data.get("sha", "")).strip()
+                tree_sha = str(commit_data.get("commit", {}).get("tree", {}).get("sha", "")).strip()
+                if not commit or not tree_sha:
+                    raise RuntimeError("GitHub не вернул SHA коммита или дерева")
+                tree_response = _github_get(
+                    f"https://api.github.com/repos/Saryanich/BITOS/git/trees/{tree_sha}?recursive=1",
+                    timeout=30, headers=headers
+                )
+                tree_response.raise_for_status()
+                data = tree_response.json()
+                if data.get("truncated"):
+                    raise RuntimeError("GitHub вернул неполное дерево репозитория")
+                remote = {}
+                for entry in data.get("tree", []):
+                    if entry.get("type") != "blob" or entry.get("mode") not in {"100644", "100755"}:
+                        continue
+                    full_path = str(entry.get("path", ""))
+                    prefix = "BITOS 06V6/"
+                    if not full_path.startswith(prefix):
+                        continue
+                    relative = full_path[len(prefix):]
+                    if self._is_managed_path(relative):
+                        remote[relative] = str(entry.get("sha", ""))
+                if not remote:
+                    raise RuntimeError("В GitHub не найдены файлы BITOS 06V6")
+            except Exception as api_error:
+                try:
+                    commit, remote = self._fetch_public_snapshot(headers=headers)
+                except Exception as fallback_error:
+                    raise RuntimeError(
+                        f"GitHub API недоступен ({api_error}); резервная проверка тоже не удалась ({fallback_error})"
+                    ) from fallback_error
             manifest = self._load_json_file(self.manifest_file, {})
             old_tracked = set(manifest.get("tracked_files", [])) if isinstance(manifest, dict) else set()
             changed = []
