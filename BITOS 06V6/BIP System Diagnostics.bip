@@ -132,6 +132,8 @@ class DiagnosticsApp:
         test("API: журнал приложения", lambda: self.client.log("BIP diagnostics self-test"))
         test("API: аудит безопасности", lambda: self.client.audit("diagnostics.self_test", {"probe": marker["probe"]}))
         test("API: шина событий", lambda: "listeners=" + str(self.client.emit("diagnostics.self_test", probe=marker["probe"])))
+        test("Действия: системный звук",
+             lambda: (self.client.play_sound("notification"), "команда звука принята")[1])
 
         def reject_traversal():
             try:

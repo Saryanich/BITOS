@@ -927,6 +927,11 @@ class BITOSAPI:
                             main_file = self._safe_relative_path(app_root, main_name)
                             if not main_file.is_file():
                                 broken += 1
+                            elif main_file.suffix.lower() in {".py", ".pyw"}:
+                                try:
+                                    compile(main_file.read_bytes(), str(main_file), "exec")
+                                except (SyntaxError, UnicodeError, OSError):
+                                    broken += 1
                         except Exception:
                             broken += 1
                     if broken:
