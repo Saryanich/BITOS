@@ -205,7 +205,6 @@ def apply_archive(archive_path: Path):
             if hashlib.sha256(payload).hexdigest() != expected_sha:
                 raise RuntimeError("SHA-256 не совпал: " + relative)
             if git_blob_sha(payload) != git_blobs.get(relative):
-            if hashlib.sha1(git_header + payload).hexdigest() != git_blobs.get(relative):
                 raise RuntimeError("Git blob SHA не совпал: " + relative)
             if relative.lower().endswith((".py", ".pyw")):
                 try:
