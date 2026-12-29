@@ -1902,13 +1902,19 @@ class Desktop:
 
                 animate()
                 timeout_id["value"] = dialog.after(119000, lambda: choose("deny"))
-            except Exception:
+            except Exception as exc:
                 self._permission_dialog_active = False
                 if dialog is not None:
                     try:
                         dialog.destroy()
                     except Exception:
                         pass
+                try:
+                    self.bitos.error_manager._log_error(
+                        "BIP permission dialog", repr(exc)
+                    )
+                except Exception:
+                    pass
                 completed.set()
 
         try:
