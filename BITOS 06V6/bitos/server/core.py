@@ -594,7 +594,7 @@ class BITOS:
         # responsive for ten seconds; otherwise the launcher retries and rolls back.
         try:
             from bitos.server.updates import mark_boot_success
-            root.after(10000, lambda: mark_boot_success(os.path.dirname(self.base_path)))
+            root.after(10000, lambda: mark_boot_success(self.base_path))
         except Exception:
             pass
 
