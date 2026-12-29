@@ -1579,9 +1579,6 @@ class Desktop:
         self._windows_shell_guard_active = False
         self._windows_shell_taskbars = {}
         self._windows_shell_user32 = None
-        self._windows_shell_root_hwnd = None
-        self._windows_shell_appbar_state = None
-        self._windows_shell_shell32 = None
         self._permission_dialog_active = False
         self.root.bind("<Destroy>", self._on_desktop_root_destroy, add="+")
         if os.name == "nt":
@@ -1610,36 +1607,9 @@ class Desktop:
             self._windows_shell_user32 = user32
             self._windows_shell_taskbars = {}
 
-            # Prevent Windows from treating the screen edge as a taskbar
-            # activation zone while BITOS owns the full screen. Save the exact
-            # previous autohide state and restore it when BITOS exits.
-            class APPBARDATA(ctypes.Structure):
-                _fields_ = [
-                    ("cbSize", wintypes.DWORD),
-                    ("hWnd", wintypes.HWND),
-                    ("uCallbackMessage", wintypes.UINT),
-                    ("uEdge", wintypes.UINT),
-                    ("rc", wintypes.RECT),
-                    ("lParam", ctypes.c_ssize_t),
-                ]
-
-            shell32 = ctypes.windll.shell32
-            shell32.SHAppBarMessage.argtypes = [
-                wintypes.DWORD, ctypes.POINTER(APPBARDATA)
-            ]
-            shell32.SHAppBarMessage.restype = ctypes.c_size_t
-            self._windows_shell_shell32 = shell32
-            appbar = APPBARDATA()
-            appbar.cbSize = ctypes.sizeof(APPBARDATA)
-            self._windows_shell_root_hwnd = int(self.root.winfo_id())
-            appbar.hWnd = wintypes.HWND(self._windows_shell_root_hwnd)
-            self._windows_shell_appbar_state = int(
-                shell32.SHAppBarMessage(0x00000004, ctypes.byref(appbar))
-            )  # ABM_GETSTATE
+            # Keep the shell's taskbar preferences untouched. BITOS only hides
+            # the taskbar HWND for this session and restores its prior visibility.
             self._windows_shell_guard_active = True
-
-            appbar.lParam = 0  # Disable taskbar auto-hide for the BITOS session.
-            shell32.SHAppBarMessage(0x0000000A, ctypes.byref(appbar))  # ABM_SETSTATE
 
             for class_name in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
                 tray = user32.FindWindowW(class_name, None)
@@ -1796,30 +1766,6 @@ class Desktop:
         if not self._windows_shell_guard_active:
             return
         try:
-            shell32 = self._windows_shell_shell32
-            previous_state = self._windows_shell_appbar_state
-            if shell32 is not None and previous_state is not None:
-                import ctypes
-                from ctypes import wintypes
-
-                class APPBARDATA(ctypes.Structure):
-                    _fields_ = [
-                        ("cbSize", wintypes.DWORD),
-                        ("hWnd", wintypes.HWND),
-                        ("uCallbackMessage", wintypes.UINT),
-                        ("uEdge", wintypes.UINT),
-                        ("rc", wintypes.RECT),
-                        ("lParam", ctypes.c_ssize_t),
-                    ]
-
-                appbar = APPBARDATA()
-                appbar.cbSize = ctypes.sizeof(APPBARDATA)
-                appbar.hWnd = wintypes.HWND(self._windows_shell_root_hwnd or 0)
-                appbar.lParam = int(previous_state)
-                shell32.SHAppBarMessage(0x0000000A, ctypes.byref(appbar))
-        except Exception:
-            pass
-        try:
             user32 = self._windows_shell_user32
             if user32 is not None:
                 for raw_hwnd, was_visible in self._windows_shell_taskbars.items():
@@ -1827,9 +1773,6 @@ class Desktop:
                         user32.ShowWindow(raw_hwnd, 5)  # SW_SHOW
         except Exception:
             pass
-        self._windows_shell_root_hwnd = None
-        self._windows_shell_appbar_state = None
-        self._windows_shell_shell32 = None
         self._windows_shell_guard_active = False
         if self._windows_shell_guard_after is not None:
             try:
