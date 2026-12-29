@@ -20,6 +20,31 @@ try:
 except ImportError:
     REQUESTS_AVAILABLE = False
 
+
+class _HTTPResponse:
+    def __init__(self, status_code, headers, content):
+        self.status_code = int(status_code)
+        self.headers = headers
+        self.content = content
+
+    def raise_for_status(self):
+        if not 200 <= self.status_code < 300:
+            raise RuntimeError(f"GitHub HTTP {self.status_code}")
+
+    def json(self):
+        return json.loads(self.content.decode("utf-8"))
+
+
+def _github_get(url, timeout=20, headers=None):
+    """GET helper that works with requests or the Python standard library."""
+    if REQUESTS_AVAILABLE:
+        return requests.get(url, timeout=timeout, headers=headers or {})
+    from urllib.request import Request, urlopen
+    request = Request(url, headers=headers or {}, method="GET")
+    with urlopen(request, timeout=timeout) as response:
+        return _HTTPResponse(response.status, response.headers, response.read())
+
+
 class BipInstaller:
     """Установщик .bip пакетов"""
     def __init__(self, parent, bitos):
@@ -459,9 +484,6 @@ class UpdateManager:
 
     def check_for_updates(self, callback=None):
         """Compare local managed files with one immutable GitHub commit."""
-        if not REQUESTS_AVAILABLE:
-            self._dispatch(callback, False, None, None, None, "requests не установлен")
-            return None
         if self.check_in_progress:
             return None
         self.check_in_progress = True
@@ -469,7 +491,7 @@ class UpdateManager:
         def run():
             headers = {"User-Agent": "BITOS-06V6-Updater",
                        "Accept": "application/vnd.github+json"}
-            commit_response = requests.get(
+            commit_response = _github_get(
                 "https://api.github.com/repos/Saryanich/BITOS/commits/main",
                 timeout=20, headers=headers
             )
@@ -479,7 +501,7 @@ class UpdateManager:
             tree_sha = str(commit_data.get("commit", {}).get("tree", {}).get("sha", "")).strip()
             if not commit or not tree_sha:
                 raise RuntimeError("GitHub не вернул SHA коммита или дерева")
-            tree_response = requests.get(
+            tree_response = _github_get(
                 f"https://api.github.com/repos/Saryanich/BITOS/git/trees/{tree_sha}?recursive=1",
                 timeout=30, headers=headers
             )
@@ -561,7 +583,7 @@ class UpdateManager:
 
     def download_update(self, progress_callback=None, complete_callback=None):
         """Download changed files from the pinned GitHub commit into a verified ZIP."""
-        if not REQUESTS_AVAILABLE or not self.remote_commit or not self.update_available:
+        if not self.remote_commit or not self.update_available:
             self._dispatch(complete_callback, False, None, "Сначала проверьте наличие обновлений")
             return None
         if self.is_downloading:
@@ -573,25 +595,27 @@ class UpdateManager:
             from urllib.parse import quote
             archive_path = self.temp_dir / f"update_{self.remote_commit[:12]}.zip"
             checksums = {}
+            git_blobs = {}
             with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
                 total = max(1, len(self.pending_files))
                 for index, relative in enumerate(self.pending_files, 1):
                     if not self._is_managed_path(relative):
                         raise RuntimeError("Обновление содержит запрещённый путь")
                     url = self.RAW_BASE.format(commit=self.remote_commit) + quote(relative, safe="/")
-                    response = requests.get(url, timeout=40, headers={"User-Agent": "BITOS-06V6-Updater"})
+                    response = _github_get(url, timeout=40, headers={"User-Agent": "BITOS-06V6-Updater"})
                     response.raise_for_status()
                     payload = response.content
                     if self._git_blob_sha(payload) != self.remote_files.get(relative):
                         raise RuntimeError(f"Git blob SHA не совпал: {relative}")
                     checksums[relative] = hashlib.sha256(payload).hexdigest()
+                    git_blobs[relative] = self.remote_files[relative]
                     archive.writestr("payload/" + relative, payload)
                     self.download_progress = int(index * 90 / total)
                     self._dispatch(progress_callback, self.download_progress,
                                    f"Загрузка файлов: {index}/{total}")
                 manifest = {
                     "schema": 1, "commit": self.remote_commit, "version": self.latest_version_raw,
-                    "files": checksums, "deleted": self.pending_deleted,
+                    "files": checksums, "git_blobs": git_blobs, "deleted": self.pending_deleted,
                     "tracked_files": sorted(self.remote_files),
                 }
                 archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))

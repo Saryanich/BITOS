@@ -167,6 +167,9 @@ def apply_archive(archive_path: Path):
         if total > MAX_ARCHIVE_BYTES:
             raise RuntimeError("Распакованный пакет превышает допустимый размер")
         updates = {}
+        git_blobs = manifest.get("git_blobs", {})
+        if not isinstance(git_blobs, dict):
+            raise RuntimeError("Некорректная Git blob checksum map")
         for relative, expected_sha in manifest["files"].items():
             target = safe_target(relative)
             member = "payload/" + relative
@@ -179,6 +182,9 @@ def apply_archive(archive_path: Path):
             payload = archive.read(member)
             if hashlib.sha256(payload).hexdigest() != expected_sha:
                 raise RuntimeError("SHA-256 не совпал: " + relative)
+            git_header = f"blob {len(payload)}\\0".encode("ascii")
+            if hashlib.sha1(git_header + payload).hexdigest() != git_blobs.get(relative):
+                raise RuntimeError("Git blob SHA не совпал: " + relative)
             if relative.lower().endswith((".py", ".pyw")):
                 try:
                     compile(payload, relative, "exec")
