@@ -30,6 +30,12 @@ MANAGED_DIRS = (
 )
 
 
+def git_blob_sha(payload: bytes) -> str:
+    """Return Git's SHA-1 for a blob, including its NUL-terminated header."""
+    header = f"blob {len(payload)}\\0".encode("ascii")
+    return hashlib.sha1(header + payload).hexdigest()
+
+
 def is_managed(path: str) -> bool:
     path = str(path).replace("\\", "/").strip("/")
     if not path or path.startswith("/") or any(part in ("", ".", "..") for part in path.split("/")):
@@ -198,7 +204,7 @@ def apply_archive(archive_path: Path):
             payload = archive.read(member)
             if hashlib.sha256(payload).hexdigest() != expected_sha:
                 raise RuntimeError("SHA-256 не совпал: " + relative)
-            git_header = f"blob {len(payload)}\\0".encode("ascii")
+            if git_blob_sha(payload) != git_blobs.get(relative):
             if hashlib.sha1(git_header + payload).hexdigest() != git_blobs.get(relative):
                 raise RuntimeError("Git blob SHA не совпал: " + relative)
             if relative.lower().endswith((".py", ".pyw")):

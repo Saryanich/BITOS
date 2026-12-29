@@ -712,3 +712,102 @@ def test_bip_installer_rejects_python_syntax_errors(tmp_path):
     ok, message = installer.install_bip(str(package))
     assert not ok
     assert "Синтаксическая ошибка" in message
+
+
+def _load_restart_helper():
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
+
+    path = Path(__file__).resolve().parents[2] / "system" / "restart.pyw"
+    loader = SourceFileLoader("bitos_restart_test_module", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def test_restart_helper_uses_git_blob_nul_header():
+    import hashlib
+
+    restart = _load_restart_helper()
+    payload = b"hello"
+    expected = hashlib.sha1(b"blob 5\\0hello").hexdigest()
+    assert restart.git_blob_sha(payload) == expected
+
+
+def test_restart_apply_archive_accepts_valid_git_blob_and_updates_manifest(tmp_path, monkeypatch):
+    import hashlib
+    import zipfile
+
+    restart = _load_restart_helper()
+    root = tmp_path / "BITOS 06V6"
+    system = root / "bitos" / "system"
+    config = system / "Config"
+    temp = system / "Temp" / "updates"
+    config.mkdir(parents=True)
+    temp.mkdir(parents=True)
+    (root / "main.pyw").write_text("old version", encoding="utf-8")
+    monkeypatch.setattr(restart, "INSTALL_ROOT", root)
+    monkeypatch.setattr(restart, "SYSTEM_ROOT", system)
+    monkeypatch.setattr(restart, "TEMP_ROOT", temp)
+    monkeypatch.setattr(restart, "CONFIG_ROOT", config)
+
+    payload = b"new version"
+    manifest = {
+        "schema": 1,
+        "commit": "a" * 40,
+        "files": {"main.pyw": hashlib.sha256(payload).hexdigest()},
+        "git_blobs": {"main.pyw": hashlib.sha1(b"blob 11\\0" + payload).hexdigest()},
+        "deleted": [],
+        "tracked_files": ["main.pyw"],
+    }
+    archive_path = temp / "valid-update.zip"
+    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("manifest.json", json.dumps(manifest))
+        archive.writestr("payload/main.pyw", payload)
+
+    backup = restart.apply_archive(archive_path)
+    assert (root / "main.pyw").read_bytes() == payload
+    assert (config / "update_boot_guard.json").is_file()
+    saved_manifest = json.loads((config / "update_manifest.json").read_text(encoding="utf-8"))
+    assert saved_manifest["commit"] == "a" * 40
+    assert saved_manifest["tracked_files"] == ["main.pyw"]
+    assert (backup / "files" / "main.pyw").read_text(encoding="utf-8") == "old version"
+
+
+def test_restart_apply_archive_rejects_wrong_git_blob_before_touching_install(tmp_path, monkeypatch):
+    import hashlib
+    import zipfile
+
+    restart = _load_restart_helper()
+    root = tmp_path / "BITOS 06V6"
+    system = root / "bitos" / "system"
+    config = system / "Config"
+    temp = system / "Temp" / "updates"
+    config.mkdir(parents=True)
+    temp.mkdir(parents=True)
+    original = root / "main.pyw"
+    original.write_text("stable version", encoding="utf-8")
+    monkeypatch.setattr(restart, "INSTALL_ROOT", root)
+    monkeypatch.setattr(restart, "SYSTEM_ROOT", system)
+    monkeypatch.setattr(restart, "TEMP_ROOT", temp)
+    monkeypatch.setattr(restart, "CONFIG_ROOT", config)
+
+    payload = b"tampered version"
+    manifest = {
+        "schema": 1,
+        "commit": "b" * 40,
+        "files": {"main.pyw": hashlib.sha256(payload).hexdigest()},
+        "git_blobs": {"main.pyw": "0" * 40},
+        "deleted": [],
+        "tracked_files": ["main.pyw"],
+    }
+    archive_path = temp / "invalid-update.zip"
+    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("manifest.json", json.dumps(manifest))
+        archive.writestr("payload/main.pyw", payload)
+
+    with pytest.raises(RuntimeError, match="Git blob SHA"):
+        restart.apply_archive(archive_path)
+    assert original.read_text(encoding="utf-8") == "stable version"
+    assert not config.joinpath("update_boot_guard.json").exists()
