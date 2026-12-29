@@ -1135,6 +1135,7 @@ class Taskbar:
         menu = tk.Menu(self.parent, tearoff=0, bg="#1F1F1F", fg="white",
                        activebackground="#0078D4")
         menu.add_command(label="Переключиться", command=lambda: self._focus_process(pid))
+        menu.add_command(label="Свернуть приложение", command=lambda: self._minimize_process(pid))
         menu.add_command(label="Завершить приложение", command=lambda: self._terminate_process(pid))
         try:
             menu.tk_popup(event.x_root, event.y_root)
@@ -1142,26 +1143,29 @@ class Taskbar:
             menu.grab_release()
 
     def _focus_process(self, pid):
-        """Restore/focus a BIP process window, or minimize it when already active."""
+        """Always restore and foreground a BIP app; never toggle it into minimized state."""
         if os.name == "nt":
             try:
                 import ctypes
                 from ctypes import wintypes
                 user32 = ctypes.windll.user32
-                user32.GetForegroundWindow.restype = wintypes.HWND
                 user32.IsWindowVisible.argtypes = [wintypes.HWND]
-                user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+                user32.GetWindowThreadProcessId.argtypes = [
+                    wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
+                ]
                 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
                 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+                user32.SetWindowPos.argtypes = [
+                    wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                    ctypes.c_int, ctypes.c_int, wintypes.UINT
+                ]
                 matches = []
 
                 @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
                 def enum_window(hwnd, _lparam):
-                    if not user32.IsWindowVisible(hwnd):
-                        return True
                     owner_pid = wintypes.DWORD()
                     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner_pid))
-                    if owner_pid.value == int(pid):
+                    if owner_pid.value == int(pid) and user32.IsWindowVisible(hwnd):
                         matches.append(hwnd)
                     return True
 
@@ -1170,11 +1174,12 @@ class Taskbar:
                     return False
                 foreground = user32.GetForegroundWindow()
                 hwnd = next((item for item in matches if item == foreground), matches[0])
-                if hwnd == foreground:
-                    user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
-                else:
-                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                    user32.SetForegroundWindow(hwnd)
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE, even if already active
+                user32.SetWindowPos(
+                    hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0,
+                    0x0001 | 0x0002 | 0x0010 | 0x0040
+                )
+                user32.SetForegroundWindow(hwnd)
                 return True
             except Exception:
                 return False
@@ -1183,6 +1188,36 @@ class Taskbar:
             return True
         except Exception:
             return False
+
+    def _minimize_process(self, pid):
+        """Minimize a BIP process only when the user explicitly selects that action."""
+        if os.name != "nt":
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            user32.GetWindowThreadProcessId.argtypes = [
+                wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
+            ]
+            user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            matches = []
+
+            @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            def enum_window(hwnd, _lparam):
+                owner_pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner_pid))
+                if owner_pid.value == int(pid):
+                    matches.append(hwnd)
+                return True
+
+            user32.EnumWindows(enum_window, 0)
+            if matches:
+                user32.ShowWindow(matches[0], 6)  # SW_MINIMIZE
+                return True
+        except Exception:
+            pass
+        return False
 
     def _terminate_process(self, pid):
         item = self.process_buttons.get(pid)
@@ -1537,88 +1572,342 @@ class Desktop:
         self.context_menu = self.create_context_menu()
         self.canvas.bind('<Button-3>', self.show_context_menu)
 
+        # Keep BITOS in a game-like fullscreen layer and suppress the Windows
+        # taskbar/start flyouts while the shell is active.
+        self._windows_shell_guard_after = None
+        self._windows_shell_guard_active = False
+        self._windows_shell_taskbars = {}
+        self._windows_shell_user32 = None
+        self._permission_dialog_active = False
+        self.root.bind("<Destroy>", self._on_desktop_root_destroy, add="+")
+        if os.name == "nt":
+            self.root.after(180, self._start_windows_shell_guard)
+
+
+    def _start_windows_shell_guard(self):
+        if os.name != "nt" or self._windows_shell_guard_active:
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            user32.FindWindowW.restype = wintypes.HWND
+            user32.IsWindowVisible.argtypes = [wintypes.HWND]
+            user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, wintypes.UINT
+            ]
+            user32.GetForegroundWindow.restype = wintypes.HWND
+            user32.GetWindowThreadProcessId.argtypes = [
+                wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
+            ]
+            self._windows_shell_user32 = user32
+            self._windows_shell_taskbars = {}
+            for class_name in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+                hwnd = user32.FindWindowW(class_name, None)
+                if hwnd:
+                    self._windows_shell_taskbars[int(hwnd)] = bool(user32.IsWindowVisible(hwnd))
+                    user32.ShowWindow(hwnd, 0)  # SW_HIDE
+
+            self._windows_shell_guard_active = True
+            self._windows_shell_guard_tick()
+        except Exception as exc:
+            self._windows_shell_guard_active = False
+            try:
+                if getattr(self.bitos.ui_manager, "logs_enabled", True):
+                    self.bitos.error_manager._log_warning("BITOS Fullscreen", str(exc))
+            except Exception:
+                pass
+
+    def _hide_windows_shell_overlays(self, user32):
+        """Hide Start/Shell flyout host windows that can float above fullscreen BITOS."""
+        try:
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.windll.kernel32
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.QueryFullProcessImageNameW.argtypes = [
+                wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                ctypes.POINTER(wintypes.DWORD)
+            ]
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            hidden_processes = {
+                "startmenuexperiencehost.exe",
+                "shellexperiencehost.exe",
+            }
+
+            @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            def enum_window(hwnd, _lparam):
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                process = kernel32.OpenProcess(0x1000, False, pid.value)
+                if not process:
+                    return True
+                try:
+                    buffer = ctypes.create_unicode_buffer(32768)
+                    size = wintypes.DWORD(len(buffer))
+                    if kernel32.QueryFullProcessImageNameW(
+                        process, 0, buffer, ctypes.byref(size)
+                    ):
+                        executable = os.path.basename(buffer.value).casefold()
+                        if executable in hidden_processes:
+                            user32.ShowWindow(hwnd, 0)  # SW_HIDE
+                finally:
+                    kernel32.CloseHandle(process)
+                return True
+
+            user32.EnumWindows(enum_window, 0)
+        except Exception:
+            pass
+
+    def _windows_shell_guard_tick(self):
+        self._windows_shell_guard_after = None
+        if not self._windows_shell_guard_active:
+            return
+        try:
+            if not self.root.winfo_exists():
+                self._restore_windows_shell()
+                return
+            import ctypes
+            from ctypes import wintypes
+            user32 = self._windows_shell_user32
+            if user32 is None:
+                return
+
+            # Keep both taskbars hidden; Windows sometimes recreates/reshows
+            # the shell window after display or Explorer state changes.
+            for raw_hwnd in tuple(self._windows_shell_taskbars):
+                hwnd = wintypes.HWND(raw_hwnd)
+                if user32.IsWindowVisible(hwnd):
+                    user32.ShowWindow(hwnd, 0)
+
+            self._hide_windows_shell_overlays(user32)
+
+            foreground = user32.GetForegroundWindow()
+            foreground_pid = wintypes.DWORD()
+            if foreground:
+                user32.GetWindowThreadProcessId(
+                    foreground, ctypes.byref(foreground_pid)
+                )
+            managed_pids = set(getattr(self.taskbar, "process_buttons", {}).keys())
+
+            if foreground and foreground_pid.value in managed_pids:
+                # BIP applications are the only external windows allowed above
+                # the BITOS desktop.
+                user32.SetWindowPos(
+                    foreground, ctypes.c_void_p(-1), 0, 0, 0, 0,
+                    0x0001 | 0x0002 | 0x0010 | 0x0040
+                )
+            elif not self._permission_dialog_active:
+                hwnd = wintypes.HWND(self.root.winfo_id())
+                user32.SetWindowPos(
+                    hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0,
+                    0x0001 | 0x0002 | 0x0010 | 0x0040
+                )
+        except Exception:
+            pass
+        try:
+            if self.root.winfo_exists() and self._windows_shell_guard_active:
+                self._windows_shell_guard_after = self.root.after(
+                    350, self._windows_shell_guard_tick
+                )
+        except Exception:
+            self._windows_shell_guard_after = None
+
+    def _restore_windows_shell(self):
+        """Restore the user's taskbars when the BITOS fullscreen shell exits."""
+        if not self._windows_shell_guard_active:
+            return
+        try:
+            user32 = self._windows_shell_user32
+            if user32 is not None:
+                for raw_hwnd, was_visible in self._windows_shell_taskbars.items():
+                    if was_visible:
+                        user32.ShowWindow(raw_hwnd, 5)  # SW_SHOW
+        except Exception:
+            pass
+        self._windows_shell_guard_active = False
+        if self._windows_shell_guard_after is not None:
+            try:
+                self.root.after_cancel(self._windows_shell_guard_after)
+            except Exception:
+                pass
+            self._windows_shell_guard_after = None
+
+    def _on_desktop_root_destroy(self, event):
+        if getattr(event, "widget", None) is self.root:
+            self._restore_windows_shell()
+
+    def _focus_started_bip_process(self, pid, attempt=0):
+        try:
+            if not self.root.winfo_exists():
+                return
+            if self.taskbar._focus_process(pid):
+                return
+            if attempt < 24:
+                self.root.after(
+                    250, lambda target_pid=pid, count=attempt + 1:
+                    self._focus_started_bip_process(target_pid, count)
+                )
+        except Exception:
+            pass
+
     def _bitos_api_permission_prompt(self, app_id, capability, action, details, request_count):
-        """Show a centered, readable BITOS-owned permission dialog on the Tk main thread."""
+        """Show an animated bottom-right BITOS permission card with all decisions visible."""
         import threading
         completed = threading.Event()
         result = {"choice": "deny"}
 
         def show_dialog():
+            dialog = None
             try:
                 if not self.root.winfo_exists():
                     completed.set()
                     return
+
+                detail_data = details if isinstance(details, dict) else {}
+                description = str(
+                    detail_data.get("label") or detail_data.get("target") or capability
+                )
                 dialog = tk.Toplevel(self.root)
                 dialog.title("Разрешение BITOS API")
                 dialog.configure(bg="#202020")
+                dialog.overrideredirect(True)
                 dialog.transient(self.root)
-                dialog.grab_set()
                 dialog.resizable(False, False)
-                dialog.minsize(540, 230)
-                tk.Label(dialog, text=f'Приложение "{app_id}" запрашивает доступ',
-                         bg="#202020", fg="white", font=("Segoe UI", 11, "bold"),
-                         wraplength=420, justify="left").pack(anchor="w", padx=18, pady=(18, 8))
-                details = details if isinstance(details, dict) else {}
-                description = str(details.get("label") or details.get("target") or capability)
-                tk.Label(dialog, text=f"Действие: {action}\nДоступ: {description}\nРазрешение: {capability}",
-                         bg="#202020", fg="#D0D0D0", wraplength=420, justify="left").pack(anchor="w", padx=18)
-                tk.Label(dialog, text="Решение будет записано в журнал безопасности.",
-                         bg="#202020", fg="#999999", wraplength=420, justify="left").pack(anchor="w", padx=18, pady=(8, 10))
-                buttons = tk.Frame(dialog, bg="#202020")
-                buttons.pack(fill="x", padx=14, pady=(0, 14))
+                dialog.attributes("-topmost", True)
+                dialog.attributes("-alpha", 0.0)
+
+                card = tk.Frame(
+                    dialog, bg="#202020", bd=1, relief="solid",
+                    highlightthickness=1, highlightbackground="#3A3A3A"
+                )
+                card.pack(fill="both", expand=True)
+
+                tk.Label(
+                    card, text="ТРЕБУЕТСЯ РАЗРЕШЕНИЕ",
+                    bg="#202020", fg="#79C8F2",
+                    font=("Segoe UI", 9, "bold")
+                ).pack(anchor="w", padx=18, pady=(14, 5))
+                tk.Label(
+                    card, text=f'Приложение «{app_id}» запрашивает доступ',
+                    bg="#202020", fg="white",
+                    font=("Segoe UI", 11, "bold"),
+                    wraplength=450, justify="left"
+                ).pack(anchor="w", padx=18, pady=(0, 8))
+                tk.Label(
+                    card,
+                    text=f"Действие: {action}\nДоступ: {description}\nРазрешение: {capability}",
+                    bg="#202020", fg="#D0D0D0",
+                    font=("Segoe UI", 9), wraplength=450, justify="left"
+                ).pack(anchor="w", padx=18)
+                tk.Label(
+                    card, text="Решение будет записано в журнал безопасности.",
+                    bg="#202020", fg="#999999", font=("Segoe UI", 8),
+                    wraplength=450, justify="left"
+                ).pack(anchor="w", padx=18, pady=(8, 12))
+
+                buttons = tk.Frame(card, bg="#202020")
+                buttons.pack(fill="x", padx=12, pady=(0, 14))
+                for column in range(3):
+                    buttons.columnconfigure(column, weight=1, uniform="permission")
 
                 timeout_id = {"value": None}
+                closing = {"value": False}
+
+                def finish():
+                    try:
+                        if dialog and dialog.winfo_exists():
+                            dialog.grab_release()
+                            dialog.destroy()
+                    except Exception:
+                        pass
+                    self._permission_dialog_active = False
+                    completed.set()
+
                 def choose(value):
+                    if closing["value"]:
+                        return
+                    closing["value"] = True
                     result["choice"] = value
                     if timeout_id["value"] is not None:
                         try:
                             dialog.after_cancel(timeout_id["value"])
                         except Exception:
                             pass
-                    try:
-                        dialog.grab_release()
-                    except Exception:
-                        pass
-                    try:
-                        if dialog.winfo_exists():
-                            dialog.destroy()
-                    except Exception:
-                        pass
-                    completed.set()
+                    finish()
 
-                timeout_id["value"] = dialog.after(119000, lambda: choose("deny"))
-                tk.Button(buttons, text="Один раз", command=lambda: choose("allow_once"),
-                          bg="#0078D4", fg="white", bd=0, padx=9, pady=7).pack(side="left", padx=3)
-                tk.Button(buttons, text="Всегда", command=lambda: choose("allow_always"),
-                          bg="#256D3A", fg="white", bd=0, padx=9, pady=7).pack(side="left", padx=3)
-                tk.Button(buttons, text="Запретить", command=lambda: choose("deny"),
-                          bg="#454545", fg="white", bd=0, padx=9, pady=7).pack(side="left", padx=3)
+                choices = [
+                    ("Разрешить\nна этот раз", "allow_once", "#1269A8"),
+                    ("Разрешить\nнавсегда", "allow_always", "#256D3A"),
+                    ("Запретить", "deny", "#454545"),
+                ]
+                for column, (label, value, color) in enumerate(choices):
+                    tk.Button(
+                        buttons, text=label,
+                        command=lambda selected=value: choose(selected),
+                        bg=color, fg="white", activebackground=color,
+                        activeforeground="white", bd=0, padx=5, pady=8,
+                        font=("Segoe UI", 9, "bold"), wraplength=125,
+                        height=2, cursor="hand2"
+                    ).grid(row=0, column=column, sticky="ew", padx=3)
+
                 if request_count > 5:
-                    tk.Button(buttons, text="Заглушить приложение", command=lambda: choose("mute"),
-                              bg="#8B2525", fg="white", bd=0, padx=9, pady=7).pack(side="left", padx=3)
+                    tk.Button(
+                        card, text="Заглушить приложение",
+                        command=lambda: choose("mute"),
+                        bg="#702B2B", fg="white", activebackground="#8B2525",
+                        activeforeground="white", bd=0, padx=12, pady=6,
+                        font=("Segoe UI", 8), cursor="hand2"
+                    ).pack(fill="x", padx=15, pady=(0, 12))
+
                 dialog.protocol("WM_DELETE_WINDOW", lambda: choose("deny"))
                 dialog.update_idletasks()
-                width, height = 560, max(230, dialog.winfo_reqheight())
-                screen_w, screen_h = dialog.winfo_screenwidth(), dialog.winfo_screenheight()
-                x = max(0, (screen_w - width) // 2)
-                y = max(0, (screen_h - height) // 2)
+                screen_w = dialog.winfo_screenwidth()
+                screen_h = dialog.winfo_screenheight()
+                width = min(500, max(380, screen_w - 24))
+                height = dialog.winfo_reqheight()
+                x = max(12, screen_w - width - 18)
+                y = max(12, screen_h - height - 24)
                 dialog.geometry(f"{width}x{height}+{x}+{y}")
                 dialog.lift()
-                try:
-                    dialog.attributes("-topmost", True)
-                    dialog.after(350, lambda: dialog.attributes("-topmost", False)
-                                 if dialog.winfo_exists() else None)
-                except tk.TclError:
-                    pass
+                dialog.grab_set()
+                self._permission_dialog_active = True
                 dialog.focus_force()
+
+                # Slide upward and fade in; keep the card above BITOS until
+                # the user makes an explicit choice or the safety timeout fires.
+                def animate(step=0):
+                    try:
+                        if not dialog.winfo_exists() or closing["value"]:
+                            return
+                        progress = min(1.0, step / 10.0)
+                        dialog.attributes("-alpha", 0.72 + 0.28 * progress)
+                        dialog.geometry(f"{width}x{height}+{x}+{int(y + 22 * (1-progress))}")
+                        if step < 10:
+                            dialog.after(16, lambda: animate(step + 1))
+                    except tk.TclError:
+                        return
+
+                animate()
+                timeout_id["value"] = dialog.after(119000, lambda: choose("deny"))
             except Exception:
+                self._permission_dialog_active = False
+                if dialog is not None:
+                    try:
+                        dialog.destroy()
+                    except Exception:
+                        pass
                 completed.set()
 
         try:
             self.root.after(0, show_dialog)
         except Exception:
             return "deny"
-        if not completed.wait(120):
+        if not completed.wait(125):
             return "deny"
         return result["choice"]
 
@@ -2378,6 +2667,12 @@ class Desktop:
             if process is not None:
                 self.taskbar.register_process(
                     process, app_id, info.get("name", app_id), info.get("icon", "▣")
+                )
+                # BIP windows are managed by BITOS and must appear above the
+                # fullscreen desktop as soon as their GUI window is created.
+                self.root.after(
+                    300, lambda target_pid=process.pid:
+                    self._focus_started_bip_process(target_pid)
                 )
             if hasattr(self.bitos, "security"):
                 self.bitos.security.log_app_launch(info.get("name", app_id), self.username)
@@ -4436,15 +4731,16 @@ class SettingsWindow:
     def _create_updates_tab(self, parent):
         tk.Label(parent, text="Обновления BITOS", font=('Segoe UI', 16, 'bold'),
                  bg='#1F1F1F', fg='white').pack(anchor='w', pady=(0, 12))
-        tk.Label(parent, text="Проверка через GitHub API. Загружаются новые и изменённые файлы только BITOS 06V6; настройки, приложения и пользовательские данные сохраняются.",
+        tk.Label(parent, text="Проверка получает только короткую информацию о последнем коммите. Архив загружается исключительно после нажатия «Скачать обновление»; настройки, приложения и пользовательские данные сохраняются.",
                  bg='#1F1F1F', fg='#A0A0A0', wraplength=560, justify='left').pack(anchor='w', pady=5)
         self.update_manager = UpdateManager(self.bitos)
         self.update_status = tk.Label(parent, text="Проверка ещё не выполнялась", bg='#1F1F1F', fg='#E0E0E0',
                                       font=('Segoe UI', 10), justify='left', wraplength=560)
         self.update_status.pack(anchor='w', pady=12)
         buttons = tk.Frame(parent, bg='#1F1F1F'); buttons.pack(anchor='w', pady=6)
-        tk.Button(buttons, text="Проверить обновления", bg='#0078D4', fg='white', bd=0,
-                  padx=14, pady=8, command=self._check_updates).pack(side=tk.LEFT, padx=4)
+        self.check_btn = tk.Button(buttons, text="Проверить обновления", bg='#0078D4', fg='white', bd=0,
+                                       padx=14, pady=8, command=self._check_updates)
+        self.check_btn.pack(side=tk.LEFT, padx=4)
         self.download_btn = tk.Button(buttons, text="Скачать обновление", bg='#303030', fg='white', bd=0,
                                       padx=14, pady=8, state='disabled', command=self._download_update)
         self.download_btn.pack(side=tk.LEFT, padx=4)
@@ -4453,12 +4749,21 @@ class SettingsWindow:
             self.update_status.config(text=f"Доступно обновление: {self.update_manager.status.get('latest_version')}")
 
     def _check_updates(self):
-        self.update_status.config(text="Проверка обновлений…")
+        if self.update_manager.check_in_progress:
+            return
+        self.check_btn.config(state="disabled", text="Проверка…")
+        self.download_btn.config(state="disabled")
+        self.update_status.config(text="Получение информации о последнем коммите…")
         self.update_manager.check_for_updates(self._on_update_checked)
 
     def _on_update_checked(self, available, version, url, notes, error):
+        try:
+            self.check_btn.config(state="normal", text="Проверить обновления")
+        except Exception:
+            pass
         if error:
             self.update_status.config(text=f"Не удалось проверить обновления: {error}")
+            self.download_btn.config(state="disabled")
             return
         if available:
             self.update_status.config(text=f"Доступна версия {version}\n{notes or 'Описание отсутствует.'}")
