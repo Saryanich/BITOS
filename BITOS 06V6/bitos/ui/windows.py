@@ -1148,6 +1148,11 @@ class Taskbar:
                 import ctypes
                 from ctypes import wintypes
                 user32 = ctypes.windll.user32
+                user32.GetForegroundWindow.restype = wintypes.HWND
+                user32.IsWindowVisible.argtypes = [wintypes.HWND]
+                user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+                user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+                user32.SetForegroundWindow.argtypes = [wintypes.HWND]
                 matches = []
 
                 @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
