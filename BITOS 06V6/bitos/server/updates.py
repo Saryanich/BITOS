@@ -511,13 +511,17 @@ class UpdateManager:
 
     def _fetch_public_snapshot(self, headers=None):
         """Fetch only the tiny Atom feed; never download the repository during a check."""
-        headers = headers or {"User-Agent": "BITOS-06V6-Updater"}
+        headers = dict(headers or {"User-Agent": "BITOS-06V6-Updater"})
+        headers.update({"Cache-Control": "no-cache", "Pragma": "no-cache"})
         feed = _github_get(
             "https://github.com/Saryanich/BITOS/commits/main.atom",
             timeout=15, headers=headers
         )
         feed.raise_for_status()
         feed_text = feed.content.decode("utf-8", errors="replace")
+        match = re.search(r"Grit::Commit/([0-9a-f]{40})", feed_text, re.I)
+        if match:
+            return match.group(1).lower()
         hashes = re.findall(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", feed_text, re.I)
         if not hashes:
             raise RuntimeError("GitHub не вернул SHA последнего коммита")
