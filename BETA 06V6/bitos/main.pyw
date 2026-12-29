@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""BITOS 06V6 launcher."""
+"""BITOS 11.02 launcher."""
 from __future__ import annotations
 
 import os
@@ -20,7 +20,7 @@ def main() -> int:
     except Exception:
         details = traceback.format_exc()
         try:
-            log_dir = os.path.join(PACKAGE_DIR, "bitos", "system", "Logs")
+            log_dir = os.path.join(PACKAGE_DIR, "system", "Logs")
             os.makedirs(log_dir, exist_ok=True)
             with open(os.path.join(log_dir, "startup_error.log"), "a", encoding="utf-8") as stream:
                 stream.write(details + "\n")
