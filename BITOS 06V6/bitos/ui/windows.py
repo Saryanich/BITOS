@@ -1871,6 +1871,9 @@ class Desktop:
                     detail_data.get("label") or detail_data.get("target") or capability
                 )
                 dialog = tk.Toplevel(self.root)
+                # Apply overrideredirect before the first map. On Tk/Windows
+                # changing this flag after a Toplevel is mapped is unreliable.
+                dialog.withdraw()
                 dialog.title("Разрешение BITOS API")
                 dialog.configure(bg="#202020")
                 dialog.overrideredirect(True)
@@ -1971,6 +1974,7 @@ class Desktop:
                 x = max(12, screen_w - width - 18)
                 y = max(12, screen_h - height - 24)
                 dialog.geometry(f"{width}x{height}+{x}+{y}")
+                dialog.deiconify()
                 dialog.lift()
                 dialog.grab_set()
                 self._permission_dialog_active = True
