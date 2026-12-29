@@ -873,6 +873,8 @@ class Taskbar:
         self.desktop = desktop
         self.start_menu_win = None
         self.window_buttons = {}
+        self.process_buttons = {}
+        self._process_poll_after = None
         self.active_window_key = None
         
         h = self.desktop.bitos.ui_manager.get_sizes()['taskbar_height']
@@ -1073,6 +1075,116 @@ class Taskbar:
             window.bind('<FocusIn>', lambda e, k=key: self._activate_window(k), add='+')
             window.bind('<Destroy>', lambda e, k=key, w=window: self._on_window_destroy(e, k, w), add='+')
             button.bind('<Button-3>', lambda e, k=key: self._show_window_menu(e, k))
+        except Exception:
+            pass
+
+    def register_process(self, process, app_id, title, icon="▣"):
+        """Register an external BIP process in the BITOS taskbar."""
+        try:
+            pid = int(process.pid)
+            if process.poll() is not None:
+                return
+            existing = self.process_buttons.get(pid)
+            if existing:
+                return
+            button = tk.Button(
+                self.tasks_frame, text=f"{icon} {str(title)[:12]}",
+                font=("Segoe UI", 8), bg=self.colors.get("taskbar_bg", "#101010"),
+                fg=self.colors.get("taskbar_fg", "#FFFFFF"), bd=0,
+                activebackground=self.colors.get("taskbar_hover", "#2B2B2B"),
+                activeforeground=self.colors.get("taskbar_fg", "#FFFFFF"),
+                padx=7, cursor="hand2",
+                command=lambda target_pid=pid: self._focus_process(target_pid),
+            )
+            button.pack(side=tk.LEFT, fill=tk.Y, padx=2, pady=3)
+            button.bind("<Button-3>", lambda event, target_pid=pid: self._show_process_menu(event, target_pid))
+            self.process_buttons[pid] = (process, button, str(title), str(app_id))
+            self._schedule_process_poll()
+        except Exception:
+            pass
+
+    def _schedule_process_poll(self):
+        if self._process_poll_after is not None:
+            return
+        try:
+            self._process_poll_after = self.parent.after(1000, self._poll_processes)
+        except Exception:
+            self._process_poll_after = None
+
+    def _poll_processes(self):
+        self._process_poll_after = None
+        for pid, item in list(self.process_buttons.items()):
+            process, button, _title, _app_id = item
+            try:
+                finished = process.poll() is not None
+            except Exception:
+                finished = True
+            if finished:
+                self.process_buttons.pop(pid, None)
+                try:
+                    button.destroy()
+                except Exception:
+                    pass
+        if self.process_buttons:
+            self._schedule_process_poll()
+
+    def _show_process_menu(self, event, pid):
+        item = self.process_buttons.get(pid)
+        if not item:
+            return
+        menu = tk.Menu(self.parent, tearoff=0, bg="#1F1F1F", fg="white",
+                       activebackground="#0078D4")
+        menu.add_command(label="Переключиться", command=lambda: self._focus_process(pid))
+        menu.add_command(label="Завершить приложение", command=lambda: self._terminate_process(pid))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _focus_process(self, pid):
+        """Restore/focus a BIP process window, or minimize it when already active."""
+        if os.name == "nt":
+            try:
+                import ctypes
+                from ctypes import wintypes
+                user32 = ctypes.windll.user32
+                matches = []
+
+                @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+                def enum_window(hwnd, _lparam):
+                    if not user32.IsWindowVisible(hwnd):
+                        return True
+                    owner_pid = wintypes.DWORD()
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner_pid))
+                    if owner_pid.value == int(pid):
+                        matches.append(hwnd)
+                    return True
+
+                user32.EnumWindows(enum_window, 0)
+                if not matches:
+                    return False
+                foreground = user32.GetForegroundWindow()
+                hwnd = next((item for item in matches if item == foreground), matches[0])
+                if hwnd == foreground:
+                    user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+                else:
+                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                    user32.SetForegroundWindow(hwnd)
+                return True
+            except Exception:
+                return False
+        try:
+            subprocess.Popen(["wmctrl", "-a", str(pid)])
+            return True
+        except Exception:
+            return False
+
+    def _terminate_process(self, pid):
+        item = self.process_buttons.get(pid)
+        if not item:
+            return
+        try:
+            item[0].terminate()
         except Exception:
             pass
 
@@ -1421,7 +1533,7 @@ class Desktop:
         self.canvas.bind('<Button-3>', self.show_context_menu)
 
     def _bitos_api_permission_prompt(self, app_id, capability, action, details, request_count):
-        """Show a BITOS-owned permission dialog on the Tk main thread."""
+        """Show a centered, readable BITOS-owned permission dialog on the Tk main thread."""
         import threading
         completed = threading.Event()
         result = {"choice": "deny"}
@@ -1437,6 +1549,7 @@ class Desktop:
                 dialog.transient(self.root)
                 dialog.grab_set()
                 dialog.resizable(False, False)
+                dialog.minsize(540, 230)
                 tk.Label(dialog, text=f'Приложение "{app_id}" запрашивает доступ',
                          bg="#202020", fg="white", font=("Segoe UI", 11, "bold"),
                          wraplength=420, justify="left").pack(anchor="w", padx=18, pady=(18, 8))
@@ -1479,6 +1592,20 @@ class Desktop:
                     tk.Button(buttons, text="Заглушить приложение", command=lambda: choose("mute"),
                               bg="#8B2525", fg="white", bd=0, padx=9, pady=7).pack(side="left", padx=3)
                 dialog.protocol("WM_DELETE_WINDOW", lambda: choose("deny"))
+                dialog.update_idletasks()
+                width, height = 560, max(230, dialog.winfo_reqheight())
+                screen_w, screen_h = dialog.winfo_screenwidth(), dialog.winfo_screenheight()
+                x = max(0, (screen_w - width) // 2)
+                y = max(0, (screen_h - height) // 2)
+                dialog.geometry(f"{width}x{height}+{x}+{y}")
+                dialog.lift()
+                try:
+                    dialog.attributes("-topmost", True)
+                    dialog.after(350, lambda: dialog.attributes("-topmost", False)
+                                 if dialog.winfo_exists() else None)
+                except tk.TclError:
+                    pass
+                dialog.focus_force()
             except Exception:
                 completed.set()
 
@@ -2240,9 +2367,15 @@ class Desktop:
         ok, result = installer.launch_app(app_id)
         if not ok:
             messagebox.showerror("Запуск приложения", result, parent=self.root)
-        elif hasattr(self.bitos, "security"):
+        else:
             info = installer.installed_apps.get(app_id, {})
-            self.bitos.security.log_app_launch(info.get("name", app_id), self.username)
+            process = getattr(installer, "last_process", None)
+            if process is not None:
+                self.taskbar.register_process(
+                    process, app_id, info.get("name", app_id), info.get("icon", "▣")
+                )
+            if hasattr(self.bitos, "security"):
+                self.bitos.security.log_app_launch(info.get("name", app_id), self.username)
         return ok
 
     def open_explorer(self, path=None):
@@ -3593,6 +3726,14 @@ class TaskManagerWindow:
                         self.apps_tree.insert("", tk.END, iid=str(key), values=(title, state))
                 except Exception:
                     pass
+            for pid, item in list(self.desktop.taskbar.process_buttons.items()):
+                process, _button, title, _app_id = item
+                try:
+                    if process.poll() is None:
+                        self.apps_tree.insert("", tk.END, iid=f"bip_{pid}",
+                                              values=(title, "Запущено (BIP)"))
+                except Exception:
+                    pass
             for item in self.proc_tree.get_children():
                 self.proc_tree.delete(item)
             processes = self._get_processes()
@@ -3631,7 +3772,14 @@ class TaskManagerWindow:
         selected = self.apps_tree.selection()
         if not selected:
             return
-        item = self.desktop.taskbar.window_buttons.get(int(selected[0]))
+        selected_id = selected[0]
+        if selected_id.startswith("bip_"):
+            try:
+                self.desktop.taskbar._focus_process(int(selected_id[4:]))
+            except Exception:
+                pass
+            return
+        item = self.desktop.taskbar.window_buttons.get(int(selected_id))
         if item:
             self.desktop.taskbar._focus_window(item[0])
 
@@ -3639,7 +3787,14 @@ class TaskManagerWindow:
         selected = self.apps_tree.selection()
         if not selected:
             return
-        item = self.desktop.taskbar.window_buttons.get(int(selected[0]))
+        selected_id = selected[0]
+        if selected_id.startswith("bip_"):
+            try:
+                self.desktop.taskbar._terminate_process(int(selected_id[4:]))
+            except Exception:
+                pass
+            return
+        item = self.desktop.taskbar.window_buttons.get(int(selected_id))
         if item:
             self.desktop._animate_window_close(item[0])
 
