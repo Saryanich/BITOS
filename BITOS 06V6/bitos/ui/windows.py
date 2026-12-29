@@ -1149,6 +1149,7 @@ class Taskbar:
                 import ctypes
                 from ctypes import wintypes
                 user32 = ctypes.windll.user32
+                user32.GetForegroundWindow.restype = wintypes.HWND
                 user32.IsWindowVisible.argtypes = [wintypes.HWND]
                 user32.GetWindowThreadProcessId.argtypes = [
                     wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
@@ -1591,6 +1592,7 @@ class Desktop:
             import ctypes
             from ctypes import wintypes
             user32 = ctypes.windll.user32
+            user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
             user32.FindWindowW.restype = wintypes.HWND
             user32.IsWindowVisible.argtypes = [wintypes.HWND]
             user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
@@ -1626,6 +1628,9 @@ class Desktop:
             import ctypes
             from ctypes import wintypes
             kernel32 = ctypes.windll.kernel32
+            kernel32.OpenProcess.argtypes = [
+                wintypes.DWORD, wintypes.BOOL, wintypes.DWORD
+            ]
             kernel32.OpenProcess.restype = wintypes.HANDLE
             kernel32.QueryFullProcessImageNameW.argtypes = [
                 wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
