@@ -1607,15 +1607,9 @@ class Desktop:
             self._windows_shell_user32 = user32
             self._windows_shell_taskbars = {}
 
-            # Only the primary taskbar is hidden: BITOS occupies the primary
-            # display. Secondary display taskbars belong to uncovered displays.
-            taskbar = user32.FindWindowW("Shell_TrayWnd", None)
-            if taskbar:
-                self._windows_shell_taskbars[int(taskbar)] = bool(
-                    user32.IsWindowVisible(taskbar)
-                )
-                user32.ShowWindow(taskbar, 0)  # SW_HIDE
-
+            # Do not change Windows taskbar preferences or hide its HWND.
+            # A real screen-sized foreground window covers it safely and
+            # allows Explorer to restore normally when BITOS exits.
             self._windows_shell_guard_active = True
 
             # "Zoomed" Tk windows use the Windows work area and leave the
@@ -1700,15 +1694,7 @@ class Desktop:
             if user32 is None:
                 return
 
-            # Explorer can recreate the primary taskbar HWND after a restart.
-            found = user32.FindWindowW("Shell_TrayWnd", None)
-            if found:
-                raw_hwnd = int(found)
-                if raw_hwnd not in self._windows_shell_taskbars:
-                    self._windows_shell_taskbars[raw_hwnd] = True
-                if user32.IsWindowVisible(found):
-                    user32.ShowWindow(found, 0)  # SW_HIDE
-
+            # Cover shell flyouts with the fullscreen foreground window.
             self._hide_windows_shell_overlays(user32)
 
             foreground = user32.GetForegroundWindow()
@@ -1750,14 +1736,7 @@ class Desktop:
         """Restore the user's taskbars when the BITOS fullscreen shell exits."""
         if not self._windows_shell_guard_active:
             return
-        try:
-            user32 = self._windows_shell_user32
-            if user32 is not None:
-                for raw_hwnd, was_visible in self._windows_shell_taskbars.items():
-                    if was_visible:
-                        user32.ShowWindow(raw_hwnd, 5)  # SW_SHOW
-        except Exception:
-            pass
+        # The native taskbar was never modified; Windows keeps its own state.
         self._windows_shell_guard_active = False
         if self._windows_shell_guard_after is not None:
             try:
