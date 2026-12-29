@@ -1579,6 +1579,7 @@ class Desktop:
         self._windows_shell_guard_active = False
         self._windows_shell_taskbars = {}
         self._windows_shell_user32 = None
+        self._windows_shell_root_hwnd = None
         self._windows_shell_appbar_state = None
         self._windows_shell_shell32 = None
         self._permission_dialog_active = False
@@ -1630,10 +1631,12 @@ class Desktop:
             self._windows_shell_shell32 = shell32
             appbar = APPBARDATA()
             appbar.cbSize = ctypes.sizeof(APPBARDATA)
-            appbar.hWnd = wintypes.HWND(self.root.winfo_id())
+            self._windows_shell_root_hwnd = int(self.root.winfo_id())
+            appbar.hWnd = wintypes.HWND(self._windows_shell_root_hwnd)
             self._windows_shell_appbar_state = int(
                 shell32.SHAppBarMessage(0x00000004, ctypes.byref(appbar))
             )  # ABM_GETSTATE
+            self._windows_shell_guard_active = True
 
             appbar.lParam = 0  # Disable taskbar auto-hide for the BITOS session.
             shell32.SHAppBarMessage(0x0000000A, ctypes.byref(appbar))  # ABM_SETSTATE
@@ -1646,7 +1649,6 @@ class Desktop:
                     )
                     user32.ShowWindow(tray, 0)  # SW_HIDE
 
-            self._windows_shell_guard_active = True
             try:
                 import atexit
                 atexit.register(self._restore_windows_shell)
@@ -1794,14 +1796,6 @@ class Desktop:
         if not self._windows_shell_guard_active:
             return
         try:
-            user32 = self._windows_shell_user32
-            if user32 is not None:
-                for raw_hwnd, was_visible in self._windows_shell_taskbars.items():
-                    if was_visible:
-                        user32.ShowWindow(raw_hwnd, 5)  # SW_SHOW
-        except Exception:
-            pass
-        try:
             shell32 = self._windows_shell_shell32
             previous_state = self._windows_shell_appbar_state
             if shell32 is not None and previous_state is not None:
@@ -1820,11 +1814,20 @@ class Desktop:
 
                 appbar = APPBARDATA()
                 appbar.cbSize = ctypes.sizeof(APPBARDATA)
-                appbar.hWnd = wintypes.HWND(self.root.winfo_id())
+                appbar.hWnd = wintypes.HWND(self._windows_shell_root_hwnd or 0)
                 appbar.lParam = int(previous_state)
                 shell32.SHAppBarMessage(0x0000000A, ctypes.byref(appbar))
         except Exception:
             pass
+        try:
+            user32 = self._windows_shell_user32
+            if user32 is not None:
+                for raw_hwnd, was_visible in self._windows_shell_taskbars.items():
+                    if was_visible:
+                        user32.ShowWindow(raw_hwnd, 5)  # SW_SHOW
+        except Exception:
+            pass
+        self._windows_shell_root_hwnd = None
         self._windows_shell_appbar_state = None
         self._windows_shell_shell32 = None
         self._windows_shell_guard_active = False
