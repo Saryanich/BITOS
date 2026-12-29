@@ -1607,10 +1607,22 @@ class Desktop:
             self._windows_shell_user32 = user32
             self._windows_shell_taskbars = {}
 
-            # Do not change Windows taskbar preferences or hide its HWND.
-            # A real screen-sized foreground window covers it safely and
-            # allows Explorer to restore normally when BITOS exits.
+            # Hide the Windows taskbars only while BITOS is active. Preserve
+            # their previous visibility and restore it when the shell exits.
+            for class_name in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+                tray = user32.FindWindowW(class_name, None)
+                if tray:
+                    self._windows_shell_taskbars[int(tray)] = bool(
+                        user32.IsWindowVisible(tray)
+                    )
+                    user32.ShowWindow(tray, 0)  # SW_HIDE
+
             self._windows_shell_guard_active = True
+            try:
+                import atexit
+                atexit.register(self._restore_windows_shell)
+            except Exception:
+                pass
 
             # "Zoomed" Tk windows use the Windows work area and leave the
             # taskbar strip uncovered. A shell must cover the actual monitor.
@@ -1694,7 +1706,18 @@ class Desktop:
             if user32 is None:
                 return
 
-            # Cover shell flyouts with the fullscreen foreground window.
+            # Explorer may recreate taskbar HWNDs. Hide recreated taskbars
+            # too, while retaining their original visibility for restoration.
+            for class_name in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+                tray = user32.FindWindowW(class_name, None)
+                if tray:
+                    raw_hwnd = int(tray)
+                    if raw_hwnd not in self._windows_shell_taskbars:
+                        self._windows_shell_taskbars[raw_hwnd] = True
+                    if user32.IsWindowVisible(tray):
+                        user32.ShowWindow(tray, 0)  # SW_HIDE
+
+            # Cover Start/Search/Shell flyouts with the fullscreen window.
             self._hide_windows_shell_overlays(user32)
 
             foreground = user32.GetForegroundWindow()
@@ -1736,7 +1759,14 @@ class Desktop:
         """Restore the user's taskbars when the BITOS fullscreen shell exits."""
         if not self._windows_shell_guard_active:
             return
-        # The native taskbar was never modified; Windows keeps its own state.
+        try:
+            user32 = self._windows_shell_user32
+            if user32 is not None:
+                for raw_hwnd, was_visible in self._windows_shell_taskbars.items():
+                    if was_visible:
+                        user32.ShowWindow(raw_hwnd, 5)  # SW_SHOW
+        except Exception:
+            pass
         self._windows_shell_guard_active = False
         if self._windows_shell_guard_after is not None:
             try:
