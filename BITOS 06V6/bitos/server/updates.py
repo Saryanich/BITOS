@@ -524,14 +524,25 @@ class UpdateManager:
         commit = hashes[0].lower()
         archive_response = _github_get(
             f"https://codeload.github.com/Saryanich/BITOS/zip/{commit}",
-            timeout=90, headers=headers
+            timeout=120, headers=headers
         )
         archive_response.raise_for_status()
+        archive_path = self.temp_dir / f"repository_{commit[:12]}.zip"
+        temp_path = archive_path.with_suffix(".zip.part")
+        with temp_path.open("wb") as output:
+            output.write(archive_response.content)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temp_path, archive_path)
+
         remote = {}
-        with zipfile.ZipFile(io.BytesIO(archive_response.content), "r") as archive:
+        with zipfile.ZipFile(archive_path, "r") as archive:
+            bad_member = archive.testzip()
+            if bad_member:
+                raise RuntimeError(f"Повреждён ZIP репозитория: {bad_member}")
             prefix = "BITOS 06V6/"
             for name in archive.namelist():
-                normalized = name.replace("\\", "/")
+                normalized = name.replace("\\\\", "/")
                 marker = "/" + prefix
                 position = normalized.find(marker)
                 if position < 0 or normalized.endswith("/"):
@@ -541,8 +552,16 @@ class UpdateManager:
                     continue
                 payload = archive.read(name)
                 remote[relative] = self._git_blob_sha(payload)
+        required = {
+            "main.pyw", "bitos/server/updates.py", "bitos/server/bitos_api.py",
+            "bitos/system/restart.pyw", "bitos/ui/windows.py",
+        }
+        missing = sorted(required - set(remote))
+        if missing:
+            raise RuntimeError("Сборка BITOS 06V6 неполная. Нет файлов: " + ", ".join(missing))
         if not remote:
             raise RuntimeError("В архиве GitHub не найдены файлы BITOS 06V6")
+        self.snapshot_archive_path = str(archive_path)
         return commit, remote
 
     def check_for_updates(self, callback=None):
@@ -552,47 +571,9 @@ class UpdateManager:
         self.check_in_progress = True
 
         def run():
-            headers = {"User-Agent": "BITOS-06V6-Updater",
-                       "Accept": "application/vnd.github+json"}
-            try:
-                commit_response = _github_get(
-                    "https://api.github.com/repos/Saryanich/BITOS/commits/main",
-                    timeout=20, headers=headers
-                )
-                commit_response.raise_for_status()
-                commit_data = commit_response.json()
-                commit = str(commit_data.get("sha", "")).strip()
-                tree_sha = str(commit_data.get("commit", {}).get("tree", {}).get("sha", "")).strip()
-                if not commit or not tree_sha:
-                    raise RuntimeError("GitHub не вернул SHA коммита или дерева")
-                tree_response = _github_get(
-                    f"https://api.github.com/repos/Saryanich/BITOS/git/trees/{tree_sha}?recursive=1",
-                    timeout=30, headers=headers
-                )
-                tree_response.raise_for_status()
-                data = tree_response.json()
-                if data.get("truncated"):
-                    raise RuntimeError("GitHub вернул неполное дерево репозитория")
-                remote = {}
-                for entry in data.get("tree", []):
-                    if entry.get("type") != "blob" or entry.get("mode") not in {"100644", "100755"}:
-                        continue
-                    full_path = str(entry.get("path", ""))
-                    prefix = "BITOS 06V6/"
-                    if not full_path.startswith(prefix):
-                        continue
-                    relative = full_path[len(prefix):]
-                    if self._is_managed_path(relative):
-                        remote[relative] = str(entry.get("sha", ""))
-                if not remote:
-                    raise RuntimeError("В GitHub не найдены файлы BITOS 06V6")
-            except Exception as api_error:
-                try:
-                    commit, remote = self._fetch_public_snapshot(headers=headers)
-                except Exception as fallback_error:
-                    raise RuntimeError(
-                        f"GitHub API недоступен ({api_error}); резервная проверка тоже не удалась ({fallback_error})"
-                    ) from fallback_error
+            headers = {"User-Agent": "BITOS-06V6-Updater"}
+            # Atom + one full codeload ZIP avoids the GitHub REST API rate limit.
+            commit, remote = self._fetch_public_snapshot(headers=headers)
             manifest = self._load_json_file(self.manifest_file, {})
             old_tracked = set(manifest.get("tracked_files", [])) if isinstance(manifest, dict) else set()
             changed = []
@@ -663,33 +644,73 @@ class UpdateManager:
 
         def run():
             import hashlib
-            from urllib.parse import quote
+            source_path = Path(getattr(self, "snapshot_archive_path", "") or "")
+            if not source_path.is_file():
+                response = _github_get(
+                    f"https://codeload.github.com/Saryanich/BITOS/zip/{self.remote_commit}",
+                    timeout=120, headers={"User-Agent": "BITOS-06V6-Updater"}
+                )
+                response.raise_for_status()
+                source_path = self.temp_dir / f"repository_{self.remote_commit[:12]}.zip"
+                source_path.write_bytes(response.content)
             archive_path = self.temp_dir / f"update_{self.remote_commit[:12]}.zip"
             checksums = {}
             git_blobs = {}
-            with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-                total = max(1, len(self.pending_files))
-                for index, relative in enumerate(self.pending_files, 1):
-                    if not self._is_managed_path(relative):
-                        raise RuntimeError("Обновление содержит запрещённый путь")
-                    url = self.RAW_BASE.format(commit=self.remote_commit) + quote(relative, safe="/")
-                    response = _github_get(url, timeout=40, headers={"User-Agent": "BITOS-06V6-Updater"})
-                    response.raise_for_status()
-                    payload = response.content
-                    if self._git_blob_sha(payload) != self.remote_files.get(relative):
-                        raise RuntimeError(f"Git blob SHA не совпал: {relative}")
-                    checksums[relative] = hashlib.sha256(payload).hexdigest()
-                    git_blobs[relative] = self.remote_files[relative]
-                    archive.writestr("payload/" + relative, payload)
-                    self.download_progress = int(index * 90 / total)
-                    self._dispatch(progress_callback, self.download_progress,
-                                   f"Загрузка файлов: {index}/{total}")
-                manifest = {
-                    "schema": 1, "commit": self.remote_commit, "version": self.latest_version_raw,
-                    "files": checksums, "git_blobs": git_blobs, "deleted": self.pending_deleted,
-                    "tracked_files": sorted(self.remote_files),
-                }
-                archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+            required = {
+                "main.pyw", "bitos/server/updates.py", "bitos/server/bitos_api.py",
+                "bitos/system/restart.pyw", "bitos/ui/windows.py",
+            }
+            seen = set()
+            with zipfile.ZipFile(source_path, "r") as source:
+                bad_member = source.testzip()
+                if bad_member:
+                    raise RuntimeError(f"ZIP репозитория повреждён: {bad_member}")
+                with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as package:
+                    candidates = []
+                    marker = "/BITOS 06V6/"
+                    for name in source.namelist():
+                        normalized = name.replace("\\\\", "/")
+                        position = normalized.find(marker)
+                        if position < 0 or normalized.endswith("/"):
+                            continue
+                        relative = normalized[position + len(marker):]
+                        if self._is_managed_path(relative):
+                            candidates.append((name, relative))
+                    for index, (name, relative) in enumerate(candidates, 1):
+                        payload = source.read(name)
+                        blob = self._git_blob_sha(payload)
+                        if blob != self.remote_files.get(relative):
+                            raise RuntimeError(f"Файл не совпадает с проверенным коммитом: {relative}")
+                        seen.add(relative)
+                        if relative in self.pending_files:
+                            checksums[relative] = hashlib.sha256(payload).hexdigest()
+                            git_blobs[relative] = blob
+                            package.writestr("payload/" + relative, payload)
+                        if relative.lower().endswith((".py", ".pyw")):
+                            try:
+                                compile(payload, relative, "exec")
+                            except (SyntaxError, UnicodeError) as exc:
+                                raise RuntimeError(f"Сборка содержит синтаксическую ошибку: {relative}: {exc}") from exc
+                        self.download_progress = int(index * 85 / max(1, len(candidates)))
+                        self._dispatch(progress_callback, self.download_progress,
+                                       f"Проверка сборки BITOS 06V6: {index}/{len(candidates)}")
+                    missing = sorted(required - seen)
+                    if missing:
+                        raise RuntimeError("Сборка BITOS 06V6 неполная: " + ", ".join(missing))
+                    if seen != set(self.remote_files):
+                        raise RuntimeError("Состав ZIP не совпадает с проверенной сборкой BITOS 06V6")
+                    manifest = {
+                        "schema": 1, "commit": self.remote_commit, "version": self.latest_version_raw,
+                        "files": checksums, "git_blobs": git_blobs, "deleted": self.pending_deleted,
+                        "tracked_files": sorted(self.remote_files),
+                    }
+                    package.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+            with zipfile.ZipFile(archive_path, "r") as check:
+                bad_member = check.testzip()
+                if bad_member:
+                    raise RuntimeError(f"Пакет обновления повреждён: {bad_member}")
+                if check.namelist().count("manifest.json") != 1:
+                    raise RuntimeError("В пакете отсутствует единственный манифест обновления")
             with zipfile.ZipFile(archive_path, "r") as check:
                 bad = check.testzip()
                 if bad:
