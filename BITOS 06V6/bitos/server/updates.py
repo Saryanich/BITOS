@@ -610,7 +610,13 @@ class UpdateManager:
 
             old_manifest = self._load_json_file(self.manifest_file, {})
             old_tracked = set(old_manifest.get("tracked_files", [])) if isinstance(old_manifest, dict) else set()
-            candidates = {item for item in old_tracked if self._is_managed_path(item)}
+            generated_suffixes = (".pyc", ".pyo", ".tmp", ".part", ".bak")
+            candidates = {
+                item for item in old_tracked
+                if self._is_managed_path(item)
+                and "__pycache__" not in Path(item).parts
+                and not str(item).lower().endswith(generated_suffixes)
+            }
 
             # Use the local managed file set as the bootstrap manifest. This
             # avoids downloading a repository-wide ZIP just to find changed files.
@@ -618,15 +624,21 @@ class UpdateManager:
                 relative_dir = Path(current).relative_to(self.install_root).as_posix()
                 directories[:] = [
                     name for name in directories
-                    if not self._is_excluded_dir(relative_dir + "/" + name)
+                    if name != "__pycache__"
+                    and not self._is_excluded_dir(relative_dir + "/" + name)
                 ]
                 for filename in filenames:
+                    if filename.lower().endswith(generated_suffixes):
+                        continue
                     relative = (Path(current) / filename).relative_to(self.install_root).as_posix()
                     if self._is_managed_path(relative):
                         candidates.add(relative)
             for filename in self.install_root.iterdir():
-                if filename.is_file() and self._is_managed_path(filename.name):
+                if (filename.is_file() and not filename.name.lower().endswith(generated_suffixes)
+                        and self._is_managed_path(filename.name)):
                     candidates.add(filename.name)
+            if len(candidates) > 5000:
+                raise RuntimeError("В каталоге BITOS слишком много управляемых файлов")
 
             required = {
                 "main.pyw", "bitos/server/updates.py", "bitos/server/bitos_api.py",
