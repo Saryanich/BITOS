@@ -163,6 +163,11 @@ class BipInstaller:
                 package_file = BITOSAPI._safe_relative_path(app_dir_path, 'package.json')
             except BITOSAPIError:
                 return False, "Недопустимый путь файла приложения"
+            if main_name.lower().endswith((".py", ".pyw")):
+                try:
+                    compile(code, main_name, "exec")
+                except (SyntaxError, UnicodeError) as exc:
+                    return False, f"Синтаксическая ошибка в BIP-приложении: {exc}"
             main_path = str(main_path_obj)
             os.makedirs(os.path.dirname(main_path), exist_ok=True)
             # Replace files atomically so an interrupted install cannot leave a partial script.

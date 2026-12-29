@@ -697,3 +697,17 @@ def test_update_boot_guard_rolls_back_after_three_failed_starts(tmp_path):
     assert "восстановлен" in warning
     assert (root / "main.pyw").read_text(encoding="utf-8") == "stable version"
     assert not guard.exists()
+
+
+def test_bip_installer_rejects_python_syntax_errors(tmp_path):
+    from bitos.server.updates import BipInstaller
+
+    installer = BipInstaller(None, FakeBITOS(tmp_path))
+    package = tmp_path / "syntax-error.bip"
+    package.write_text(
+        "---METADATA---\nid: syntax.bad\nmain: main.py\n---CODE---\ndef broken(:\n    pass\n",
+        encoding="utf-8",
+    )
+    ok, message = installer.install_bip(str(package))
+    assert not ok
+    assert "Синтаксическая ошибка" in message

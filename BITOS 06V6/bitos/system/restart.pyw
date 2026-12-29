@@ -179,6 +179,11 @@ def apply_archive(archive_path: Path):
             payload = archive.read(member)
             if hashlib.sha256(payload).hexdigest() != expected_sha:
                 raise RuntimeError("SHA-256 не совпал: " + relative)
+            if relative.lower().endswith((".py", ".pyw")):
+                try:
+                    compile(payload, relative, "exec")
+                except (SyntaxError, UnicodeError) as exc:
+                    raise RuntimeError("Синтаксическая ошибка в файле обновления " + relative) from exc
             updates[relative] = (target, payload)
         deleted = manifest.get("deleted", [])
         if not isinstance(deleted, list) or any(not is_managed(item) for item in deleted):
@@ -189,6 +194,16 @@ def apply_archive(archive_path: Path):
     previous_manifest_bytes = previous_manifest.read_bytes() if previous_manifest.is_file() else None
     guard_file = CONFIG_ROOT / "update_boot_guard.json"
     try:
+        CONFIG_ROOT.mkdir(parents=True, exist_ok=True)
+        guard = {
+            "schema": 1, "attempts": 0, "backup_dir": str(backup_dir),
+            "commit": str(manifest.get("commit", "")), "created_at": time.time(),
+        }
+        # The guard is durable before the first program file is replaced.
+        atomic_write(
+            guard_file,
+            json.dumps(guard, ensure_ascii=False, indent=2).encode("utf-8"),
+        )
         for relative, (target, payload) in updates.items():
             atomic_write(target, payload)
         for relative in deleted:
@@ -198,15 +213,6 @@ def apply_archive(archive_path: Path):
         tracked = manifest.get("tracked_files", [])
         if not isinstance(tracked, list) or any(not is_managed(item) for item in tracked):
             raise RuntimeError("Некорректный список файлов манифеста")
-        CONFIG_ROOT.mkdir(parents=True, exist_ok=True)
-        guard = {
-            "schema": 1, "attempts": 0, "backup_dir": str(backup_dir),
-            "commit": str(manifest.get("commit", "")), "created_at": time.time(),
-        }
-        atomic_write(
-            guard_file,
-            json.dumps(guard, ensure_ascii=False, indent=2).encode("utf-8"),
-        )
         atomic_write(
             previous_manifest,
             json.dumps({
